@@ -1,5 +1,19 @@
+# Virtual environment
 .venv/
+venv/
+
+# Python caches
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
 
+# Runtime outputs
 outputs/
+
+# IDE
+.vscode/
+.idea/
+*.swp

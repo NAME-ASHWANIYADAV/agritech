@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools >= 68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agritech-rp"
+version = "1.0.0"
+description = "District-scale wheat monitoring and validation pipeline for Punjab & Haryana."
+readme = "README.md"
+requires-python = ">= 3.9"
+license = { text = "MIT" }
+authors = [{ name = "AgriTech-RP Contributors" }]
+
+dependencies = [
+    "requests >= 2.28",
+    "pandas >= 1.5",
+    "numpy >= 1.23",
+    "pypdf >= 3.0",
+    "plotly >= 5.10",
+]
+
+[project.optional-dependencies]
+gee = ["earthengine-api >= 0.1.370"]
+
+[project.scripts]
+agritech-pipeline = "agritech.cli.pipeline:main"
+agritech-validate = "agritech.cli.validate:main"
+
+[tool.setuptools.packages.find]
+include = ["agritech*"]
