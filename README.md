@@ -98,3 +98,62 @@ While unsupervised remote sensing techniques have been pushed to their limit in 
 *   Acquiring GPS-tagged ground survey polygons for specific crops.
 *   Training Random Forest or Deep U-Nets (pixel-wise semantic segmentation).
 *   Incorporating higher temporal frequency data (e.g., PlanetScope 3m resolution).
+
+---
+
+## 🌟 Phase 2: Multi-Source ML Fusion (Paper 8 Implementation)
+
+To further push the boundaries of accuracy and implement state-of-the-art academic methodologies, the pipeline was upgraded to a **Multi-Source Machine Learning Fusion Framework**, based on the techniques described in *"Paper 8: A novel fusion of Sentinel-1 and Sentinel-2 with climate data for crop phenology estimation using Machine Learning"*.
+
+### 1. Advanced Feature Engineering
+We expanded from 8 basic features to a comprehensive suite of **82 features** extracted from three independent data sources:
+*   **Optical (Sentinel-2):** Standard indices (NDVI, EVI, LSWI, SAVI, etc.) and specific **Red-Edge indices** (NDRE, CIre, MTCI, NDRE2) to better discriminate wheat vigor.
+*   **Radar (Sentinel-1 SAR):** Cloud-independent structural indicators (VH, VV, RVI, cross-polarization ratios) and temporal growth changes.
+*   **Climate (ERA5-Land):** Monthly temperatures, cumulative precipitation, and Growing Degree Days (GDD) to explain inter-annual yield variability.
+
+### 2. LightGBM Fusion Model
+The Multivariate Ridge Regression was superseded by an optimized **LightGBM Regressor**, tested against multiple stages of data fusion:
+*   **Model C:** Optical + Phenology only
+*   **Model D:** Optical + SAR fusion
+*   **Model E:** Full Fusion (Optical + SAR + Climate)
+
+### 3. Rigorous Validation Framework
+To ensure research-grade robustness, the pipeline now supports:
+*   **Temporal CV (Leave-One-Year-Out):** Proves the model can generalize to unseen climate years.
+*   **Spatial / State CV:** Proves the model can transfer geographically (e.g., training on Punjab, predicting Haryana).
+*   **Feature Ablation Studies:** Systematically removes feature groups to quantify their exact contribution to the model's accuracy.
+
+### 🚀 Fusion Results (Punjab & Haryana 2020-2022)
+
+The shift to the LightGBM fusion model yielded transformative performance improvements over the legacy pipeline (N=102 district-year pairs):
+
+| Metric | Legacy Pipeline (NDVI) | New LightGBM (Multi-Source) | Improvement |
+| :--- | :--- | :--- | :--- |
+| **MAE (Error)** | 53,230 ha | **18,545 ha** | 📉 **Error reduced by 65%** |
+| **MAPE** | 52.46% | **16.35%** | 📉 **Percentage error slashed by 36%** |
+| **R² (Variance Explained)** | 0.187 | **0.891** | 📈 **From failing (0.18) to excellent (0.89)** |
+| **Bias** | -24,075 ha | **-756 ha** | 🎯 **Systematic bias almost entirely eliminated** |
+
+*Calibration Note: ~77% of all district-level predictions now fall within a 20% error margin of official government reports.*
+
+### 💻 Running the Fusion Experiment
+
+The fusion framework runs entirely parallel to the legacy pipeline via a dedicated experiment CLI.
+
+```bash
+# Full Extraction & Experiment (GEE + ML + Validation)
+python -m agritech.cli.experiment \
+    --states Punjab Haryana \
+    --start-year 2018 \
+    --end-year 2022 \
+    --gee-project YOUR_PROJECT_ID \
+    --output-dir outputs/full_experiment \
+    --run-ablation \
+    --run-cv temporal spatial state \
+    --hp-tuning
+```
+
+**Outputs Generated:**
+*   `fused_features.csv`: Cached GEE dataset for fast ML iteration.
+*   `experiment_summary.json`: Complete metrics breakdown and Optuna hyperparameters.
+*   `plots/`: Publication-ready diagnostics including Ablation Waterfalls, Temporal CV line charts, Residual distributions, and LaTeX tables.

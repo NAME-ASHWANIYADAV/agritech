@@ -73,8 +73,9 @@ def _mask_s2_clouds(image):
 
 
 def _add_indices(image):
-    """Compute NDVI, EVI, LSWI, and BSI from Sentinel-2 bands."""
+    """Compute NDVI, EVI, LSWI, BSI, NDWI, NDMI, SAVI from Sentinel-2 bands."""
     b2 = image.select("B2")   # Blue
+    b3 = image.select("B3")   # Green
     b4 = image.select("B4")   # Red
     b8 = image.select("B8")   # NIR
     b11 = image.select("B11")  # SWIR-1
@@ -95,7 +96,40 @@ def _add_indices(image):
     bsi_den = b11.add(b4).add(b8).add(b2)
     bsi = bsi_num.divide(bsi_den).rename("BSI")
 
-    return image.addBands([ndvi, evi, lswi, bsi])
+    # NDWI = (Green - NIR) / (Green + NIR)
+    ndwi = b3.subtract(b8).divide(b3.add(b8)).rename("NDWI")
+
+    # NDMI = (NIR - SWIR1) / (NIR + SWIR1)  (same formula as LSWI, kept for naming)
+    ndmi = b8.subtract(b11).divide(b8.add(b11)).rename("NDMI")
+
+    # SAVI = 1.5 * (NIR - Red) / (NIR + Red + 0.5)
+    savi = b8.subtract(b4).multiply(1.5).divide(
+        b8.add(b4).add(5000)  # 0.5 * 1e4 scale
+    ).rename("SAVI")
+
+    return image.addBands([ndvi, evi, lswi, bsi, ndwi, ndmi, savi])
+
+
+def _add_rededge_indices(image):
+    """Compute red-edge indices from Sentinel-2 bands B5, B6, B7, B8A.
+
+    - NDRE  = (B8A - B5) / (B8A + B5)
+    - CIre  = (B8A / B5) - 1
+    - MTCI  = (B6  - B5) / (B5 - B4)
+    - NDRE2 = (B7  - B5) / (B7 + B5)
+    """
+    b4 = image.select("B4")
+    b5 = image.select("B5")   # Red-edge 1
+    b6 = image.select("B6")   # Red-edge 2
+    b7 = image.select("B7")   # Red-edge 3
+    b8a = image.select("B8A")  # Narrow NIR
+
+    ndre = b8a.subtract(b5).divide(b8a.add(b5)).rename("NDRE")
+    cire = b8a.divide(b5.max(1)).subtract(1).rename("CIre")
+    mtci = b6.subtract(b5).divide(b5.subtract(b4).max(1)).rename("MTCI")
+    ndre2 = b7.subtract(b5).divide(b7.add(b5)).rename("NDRE2")
+
+    return image.addBands([ndre, cire, mtci, ndre2])
 
 
 def _monthly_composite(collection, year, month, duration_days=31):
@@ -559,6 +593,296 @@ def _estimate_year_advanced(
 
 
 # ======================================================================
+# Fused Multi-Source Estimation (Paper 8 approach)
+# ======================================================================
+
+
+def _build_sar_features_expanded(fc_geom, year_start: int):
+    """Build expanded SAR feature stack with ratios and RVI.
+
+    Returns an ee.Image with bands for 3 months:
+        VH, VV, VH_VV_ratio, VV_VH_diff, RVI per month
+        + VH/VV change from pre-season to peak
+        + DpRVI-inspired feature for peak month
+    """
+    s1 = (
+        ee.ImageCollection("COPERNICUS/S1_GRD")
+        .filterBounds(fc_geom)
+        .filter(ee.Filter.eq("instrumentMode", "IW"))
+        .filter(
+            ee.Filter.listContains("transmitterReceiverPolarisation", "VH")
+        )
+        .filter(
+            ee.Filter.listContains("transmitterReceiverPolarisation", "VV")
+        )
+        .filter(ee.Filter.eq("orbitProperties_pass", "ASCENDING"))
+        .select(["VH", "VV"])
+    )
+
+    sar_months = [
+        ("nov", year_start, 11),
+        ("jan", year_start + 1, 1),
+        ("mar", year_start + 1, 3),
+    ]
+
+    bands = []
+    composites = {}
+    for suffix, yr, mo in sar_months:
+        start = ee.Date.fromYMD(yr, mo, 1)
+        end = start.advance(31, "day")
+        monthly = s1.filterDate(start, end).median()
+        composites[suffix] = monthly
+
+        vh = monthly.select("VH").rename(f"VH_{suffix}")
+        vv = monthly.select("VV").rename(f"VV_{suffix}")
+        # VH/VV ratio (in dB: VH - VV)
+        vh_vv_ratio = vh.subtract(vv).rename(f"VH_VV_ratio_{suffix}")
+        # VV - VH difference
+        vv_vh_diff = vv.subtract(vh).rename(f"VV_VH_diff_{suffix}")
+        # Radar Vegetation Index: 4 * σ_VH / (σ_VH + σ_VV)
+        # In dB domain, convert to linear first
+        vh_lin = ee.Image(10).pow(vh.divide(10))
+        vv_lin = ee.Image(10).pow(vv.divide(10))
+        rvi = vh_lin.multiply(4).divide(vh_lin.add(vv_lin)).rename(
+            f"RVI_{suffix}"
+        )
+
+        bands.extend([vh, vv, vh_vv_ratio, vv_vh_diff, rvi])
+
+    # Temporal change features (pre-season → peak)
+    vh_change = (
+        composites["jan"].select("VH")
+        .subtract(composites["nov"].select("VH"))
+        .rename("VH_change_pre_peak")
+    )
+    vv_change = (
+        composites["jan"].select("VV")
+        .subtract(composites["nov"].select("VV"))
+        .rename("VV_change_pre_peak")
+    )
+    bands.extend([vh_change, vv_change])
+
+    # DpRVI-inspired: degree of polarisation proxy
+    # DpRVI ≈ 1 - (VV_lin / (VH_lin + VV_lin))
+    vh_jan_lin = ee.Image(10).pow(
+        composites["jan"].select("VH").divide(10)
+    )
+    vv_jan_lin = ee.Image(10).pow(
+        composites["jan"].select("VV").divide(10)
+    )
+    dprvi = ee.Image(1).subtract(
+        vv_jan_lin.divide(vh_jan_lin.add(vv_jan_lin))
+    ).rename("DpRVI_jan")
+    bands.append(dprvi)
+
+    return ee.Image.cat(bands)
+
+
+def _estimate_year_fused(
+    fc,
+    year_start: int,
+    cloud_max: float,
+    reduce_scale: float,
+) -> pd.DataFrame:
+    """Full multi-source feature extraction for one Rabi season.
+
+    Extracts ~45 remote-sensing features per district (optical basic,
+    red-edge, SAR, phenology).  Climate features are added separately
+    by the experiment CLI to keep GEE calls modular.
+    """
+    fc_geom = fc.geometry()
+
+    print(
+        f"[FUSED] Building expanded features for "
+        f"{year_start}-{year_start + 1}..."
+    )
+
+    # ---- Optical: cloud-masked S2 with all indices ----
+    s2 = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(fc_geom)
+        .filterDate(f"{year_start}-10-15", f"{year_start + 1}-04-15")
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", cloud_max))
+        .map(_mask_s2_clouds)
+        .map(_add_indices)
+        .map(_add_rededge_indices)
+    )
+
+    # ---- Monthly composites for basic + red-edge indices ----
+    basic_indices = ["NDVI", "EVI", "LSWI", "BSI", "NDWI", "NDMI", "SAVI"]
+    rededge_indices = ["NDRE", "CIre", "MTCI", "NDRE2"]
+    all_indices = basic_indices + rededge_indices
+
+    months = [
+        ("nov", year_start, 11),
+        ("dec", year_start, 12),
+        ("jan", year_start + 1, 1),
+        ("feb", year_start + 1, 2),
+        ("mar", year_start + 1, 3),
+    ]
+
+    optical_bands = []
+    monthly_ndvi = {}
+    for suffix, yr, mo in months:
+        composite = _monthly_composite(s2, yr, mo)
+        for idx in all_indices:
+            band = composite.select(idx).rename(f"{idx}_{suffix}")
+            optical_bands.append(band)
+        # Store NDVI composites for phenology
+        monthly_ndvi[suffix] = composite.select("NDVI")
+
+    optical_stack = ee.Image.cat(optical_bands)
+
+    # ---- Phenology features ----
+    ndvi_values = {k: v for k, v in monthly_ndvi.items()}
+    ndvi_nov = ndvi_values["nov"]
+    ndvi_jan = ndvi_values["jan"]
+    ndvi_feb = ndvi_values["feb"]
+    ndvi_mar = ndvi_values["mar"]
+
+    peak_ndvi = ndvi_jan.max(ndvi_feb).rename("peak_ndvi_value")
+    ndvi_amplitude = peak_ndvi.subtract(ndvi_nov).rename("ndvi_amplitude")
+    greenup_slope = ndvi_amplitude.divide(75).rename("greenup_slope")  # ~75 days Nov→Jan
+    senescence_slope = peak_ndvi.subtract(ndvi_mar).divide(60).rename(
+        "senescence_slope"
+    )  # ~60 days Jan→Mar
+
+    # Integrated NDVI (sum of monthly means as proxy for area under curve)
+    integrated = (
+        ndvi_nov.add(ndvi_values["dec"])
+        .add(ndvi_jan).add(ndvi_feb).add(ndvi_mar)
+        .rename("integrated_ndvi")
+    )
+
+    # Peak month proxy (1=Nov, 2=Dec, 3=Jan, 4=Feb, 5=Mar)
+    # Approximate: if Feb > Jan, peak_month=4, else 3
+    peak_month = ndvi_feb.gt(ndvi_jan).multiply(4).add(
+        ndvi_feb.lte(ndvi_jan).multiply(3)
+    ).rename("peak_ndvi_month")
+
+    # Pixel-area from phenological wheat mask (reuse existing logic)
+    evi_peak = optical_stack.select("EVI_jan").max(
+        optical_stack.select("EVI_feb")
+    )
+    lswi_peak = optical_stack.select("LSWI_jan").max(
+        optical_stack.select("LSWI_feb")
+    )
+
+    wheat_mask = (
+        peak_ndvi.gt(0.42)
+        .And(ndvi_nov.lt(0.30))
+        .And(ndvi_amplitude.gt(0.20))
+        .And(senescence_slope.gt(0.0015))
+        .And(evi_peak.gt(0.22))
+        .And(lswi_peak.gt(-0.05))
+    )
+
+    ndvi_soil, ndvi_veg = 0.15, 0.80
+    wheat_frac = (
+        peak_ndvi.subtract(ndvi_soil)
+        .divide(ndvi_veg - ndvi_soil)
+        .clamp(0.0, 1.0)
+    )
+
+    pixel_area = (
+        wheat_mask.multiply(wheat_frac)
+        .multiply(ee.Image.pixelArea())
+        .divide(10000)
+        .rename("pixel_area_ha")
+    )
+
+    frac_veg = peak_ndvi.gt(0.3).rename("frac_veg")
+
+    phenology_stack = ee.Image.cat([
+        peak_ndvi, ndvi_amplitude, greenup_slope,
+        senescence_slope, integrated, peak_month,
+        pixel_area, frac_veg,
+    ])
+
+    # ---- SAR features ----
+    print(
+        f"[FUSED] Adding expanded SAR features for "
+        f"{year_start}-{year_start + 1}..."
+    )
+    sar_stack = _build_sar_features_expanded(fc_geom, year_start)
+
+    # ---- Combine all into single stack ----
+    full_stack = ee.Image.cat([optical_stack, phenology_stack, sar_stack])
+
+    # ---- Reduce to district level ----
+    retry_pairs = [
+        (float(reduce_scale), 4),
+        (max(float(reduce_scale), 120.0), 8),
+        (max(float(reduce_scale), 250.0), 16),
+    ]
+    retry_pairs = list(dict.fromkeys(retry_pairs))
+
+    features = None
+    last_err = None
+    for scale, tile_scale in retry_pairs:
+        try:
+            reduced = full_stack.reduceRegions(
+                collection=fc,
+                reducer=ee.Reducer.sum().combine(
+                    ee.Reducer.mean(), sharedInputs=True
+                ),
+                scale=scale,
+                tileScale=tile_scale,
+            )
+            features = reduced.getInfo().get("features", [])
+            break
+        except Exception as exc:
+            msg = str(exc)
+            last_err = exc
+            if (
+                "Computation timed out" in msg
+                or "memory capacity exceeded" in msg
+            ):
+                print(
+                    f"[WARN] Timeout at scale={scale}, "
+                    f"tileScale={tile_scale}. Retrying …"
+                )
+                continue
+            raise
+
+    if features is None:
+        raise RuntimeError(
+            f"Failed for fused extraction "
+            f"{year_start}-{year_start + 1}: {last_err}"
+        )
+
+    # ---- Parse results ----
+    band_names = full_stack.bandNames().getInfo()
+    rows: List[Dict[str, object]] = []
+    for feat in features:
+        prop = feat.get("properties", {})
+        district = str(prop.get("ADM2_NAME", "")).strip()
+        state = str(prop.get("ADM1_NAME", "")).strip()
+        row = {
+            "state": state,
+            "district": district,
+            "district_norm": normalize_district_name(district),
+            "year_start": int(year_start),
+            "year_label": f"{year_start}-{year_start + 1}",
+        }
+
+        # Extract mean for all bands (use _mean suffix from reducer)
+        for band in band_names:
+            mean_key = f"{band}_mean"
+            sum_key = f"{band}_sum"
+            if band == "pixel_area_ha":
+                row[band] = float(prop.get(sum_key, 0) or 0)
+            else:
+                row[band] = float(prop.get(mean_key, 0) or 0)
+
+        # Ensure pred_area_ha column exists (aliases pixel_area_ha)
+        row["pred_area_ha"] = row.get("pixel_area_ha", 0)
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+# ======================================================================
 # Legacy Prediction (simple NDVI thresholding)
 # ======================================================================
 
@@ -693,6 +1017,7 @@ def generate_predictions(
     cloud_max: float = 60.0,
     reduce_scale: float = 60.0,
     use_legacy: bool = False,
+    method: str = "advanced",
 ) -> pd.DataFrame:
     """Run wheat prediction for every year in the requested range.
 
@@ -700,7 +1025,10 @@ def generate_predictions(
     ----------
     use_legacy : bool
         If True, use the old simple NDVI thresholding method.
-        If False (default), use the advanced multi-layer pipeline.
+        Overrides *method* if True.
+    method : str
+        One of ``"legacy"``, ``"advanced"``, ``"fused"``.
+        ``"fused"`` uses the Paper-8-style expanded feature extraction.
     """
     init_ee(gee_project)
     fc = district_fc(states)
@@ -712,8 +1040,15 @@ def generate_predictions(
             f"{start_year}-{end_year}. Use end-year >= {S2_FIRST_RABI_YEAR}."
         )
 
-    method = "LEGACY (NDVI threshold)" if use_legacy else "ADVANCED (RF + phenology + SAR)"
-    print(f"[INFO] Prediction method: {method}")
+    if use_legacy:
+        method = "legacy"
+
+    method_labels = {
+        "legacy": "LEGACY (NDVI threshold)",
+        "advanced": "ADVANCED (RF + phenology + SAR)",
+        "fused": "FUSED (50+ features: optical + red-edge + SAR + phenology)",
+    }
+    print(f"[INFO] Prediction method: {method_labels.get(method, method)}")
 
     all_frames = []
     if start_year < S2_FIRST_RABI_YEAR:
@@ -724,11 +1059,18 @@ def generate_predictions(
         )
 
     for year in range(pred_start_year, end_year + 1):
-        if use_legacy:
+        if method == "legacy":
             year_df = _estimate_year_legacy(
                 fc=fc,
                 year_start=year,
                 ndvi_threshold=ndvi_threshold,
+                cloud_max=cloud_max,
+                reduce_scale=reduce_scale,
+            )
+        elif method == "fused":
+            year_df = _estimate_year_fused(
+                fc=fc,
+                year_start=year,
                 cloud_max=cloud_max,
                 reduce_scale=reduce_scale,
             )

@@ -5,5 +5,14 @@ numpy>=1.23
 pypdf>=3.0
 plotly>=5.10
 
+# ML / Experiment
+lightgbm>=4.0
+scikit-learn>=1.2
+optuna>=3.0
+matplotlib>=3.6
+
 # Optional: Google Earth Engine (needed for satellite predictions)
 # earthengine-api>=0.1.370
+
+# Optional: SHAP feature importance
+# shap>=0.42

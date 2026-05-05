@@ -17,14 +17,20 @@ dependencies = [
     "numpy >= 1.23",
     "pypdf >= 3.0",
     "plotly >= 5.10",
+    "lightgbm >= 4.0",
+    "scikit-learn >= 1.2",
+    "optuna >= 3.0",
+    "matplotlib >= 3.6",
 ]
 
 [project.optional-dependencies]
 gee = ["earthengine-api >= 0.1.370"]
+shap = ["shap >= 0.42"]
 
 [project.scripts]
 agritech-pipeline = "agritech.cli.pipeline:main"
 agritech-validate = "agritech.cli.validate:main"
+agritech-experiment = "agritech.cli.experiment:main"
 
 [tool.setuptools.packages.find]
 include = ["agritech*"]
