@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterable, Tuple
+from typing import Iterable, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -113,6 +113,45 @@ def write_ground_truth_map(
         },
         color_continuous_scale="YlGn",
         title=f"Official DES Wheat Area (ha) - {map_year}-{map_year + 1} (Rabi)",
+    )
+    fig.update_geos(fitbounds="locations", visible=False)
+    fig.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0})
+    fig.write_html(str(output_html), include_plotlyjs="cdn")
+    return subset
+
+
+def write_prediction_map(
+    pred_df: pd.DataFrame,
+    geojson: dict,
+    map_year: int,
+    output_html: Path,
+    state: Optional[str] = None,
+) -> pd.DataFrame:
+    """Write an interactive predicted wheat-area choropleth."""
+    _ensure_plotly()
+    subset = pred_df[pred_df["year_start"] == map_year].copy()
+    if state:
+        subset = subset[subset["state"] == state].copy()
+    subset["feature_id"] = subset["state"] + "|" + subset["district_norm"]
+    subset = subset.sort_values(["state", "district", "year_start"])
+    subset = subset.drop_duplicates(subset=["feature_id"], keep="last")
+    title_state = state if state else "Punjab-Haryana"
+
+    fig = px.choropleth(
+        subset,
+        geojson=geojson,
+        locations="feature_id",
+        featureidkey="properties.feature_id",
+        color="pred_area_ha",
+        hover_name="district",
+        hover_data={
+            "state": True,
+            "year_label": True,
+            "pred_area_ha": ":,.0f",
+            "feature_id": False,
+        },
+        color_continuous_scale="YlGn",
+        title=f"Predicted Wheat Area (ha) - {title_state} - {map_year}-{map_year + 1}",
     )
     fig.update_geos(fitbounds="locations", visible=False)
     fig.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0})

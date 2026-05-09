@@ -1,100 +1,182 @@
-# AgriTech-RP: Satellite-Based Wheat Area Estimation
+# AgriTech: Punjab-Haryana Crop Monitoring with Google Earth Engine
 
-AgriTech-RP is an advanced, automated pipeline for predicting district-level wheat crop surface area across Indian states (specifically Punjab and Haryana) using Google Earth Engine (GEE). 
+This repository implements a reproducible Google Earth Engine pipeline for
+wheat-area prediction and agriculture monitoring over Punjab and Haryana.
 
-The project leverages multi-sensor satellite imagery (Sentinel-2 optical + Sentinel-1 SAR) to replace slow, manual agricultural surveys with rapid, scalable, and highly accurate statistical models.
+The current implementation uses only real public data sources:
 
-## 🚀 Key Results (2020-2022)
+- Sentinel-2 Surface Reflectance for optical phenology and red-edge indices.
+- Sentinel-1 GRD for SAR polarization dynamics.
+- CHIRPS daily rainfall for seasonal precipitation context.
+- SRTM elevation for terrain context.
+- DES APY reports for district-level wheat area ground truth.
+- Public district boundary data for map visualization.
 
-Achieving high accuracy in unsupervised satellite crop detection is notoriously difficult due to mixed farming and cloud cover. Our final multivariate regression model achieved:
+No synthetic labels or random crop classes are generated.
 
-*   **Overall Fit (R²):** `+0.57` (Explains 57% of area variance across all districts)
-*   **Systematic Bias:** `Near Zero` (No systematic over/underestimation)
-*   ** पंजाब (Punjab) Accuracy:** `75.3%` (MAPE: 24.7%) — Exceptional performance in large-scale farming regions!
-*   **Spatial Correlation:** `0.75` (Pearson) — Accurately identifies which districts have the most/least wheat.
+## What the Pipeline Does
 
----
+1. Loads Punjab and Haryana district boundaries from GEE.
+2. Builds Rabi-season satellite composites.
+3. Computes optical, red-edge, moisture, SAR, rainfall, and terrain features.
+4. Produces district-year wheat-area estimates.
+5. Downloads official DES APY wheat-area records.
+6. Validates predictions using a spatial district holdout regression protocol.
+7. Writes CSV reports and interactive HTML maps.
 
-## 📂 Codebase Structure
-
-The codebase has been completely refactored from legacy flat scripts into a professional, modular Python package.
+## Repository Structure
 
 ```text
-AgriTech-RP/
-├── agritech/
-│   ├── cli/
-│   │   ├── pipeline.py    # Main CLI entry point (Run this!)
-│   │   └── validate.py    # Legacy standalone validation script
-│   ├── config.py          # Centralized configuration & constants
-│   ├── gee.py             # CORE ENGINE: Earth Engine interactions & feature extraction
-│   ├── groundtruth.py     # DES APY data parsing (PDF/CSV)
-│   ├── maps.py            # Static HTML map generation algorithms
-│   ├── merge.py           # Evaluation joins and MULTIVARIATE REGRESSION logic
-│   ├── metrics.py         # Statistical scoring (MAPE, R², Pearson, Bias, RMSE)
-│   └── normalize.py       # District name fuzzy matching/cleaning
-├── legacy/                # Original unmaintained flat scripts (for reference)
-├── outputs/               # Auto-generated CSVs and HTML maps
-├── setup.py               # (Optional) Package installation config
-└── README.md
+agritech/
+  cli/
+    pipeline.py      End-to-end GEE prediction + DES validation runner
+    validate.py      Standalone validation runner
+  config.py          Dataset IDs, season windows, lookup tables
+  gee.py             Earth Engine preprocessing and feature extraction
+  groundtruth.py     DES APY PDF download and parsing
+  maps.py            Plotly district choropleth maps
+  merge.py           Prediction/ground-truth join and ridge calibration
+  metrics.py         Regression metrics
+  normalize.py       District-name normalization
+legacy/
+  argitechini_legacy_colab.py
+MODEL_ANALYSIS.md
 ```
 
----
+## Datasets
 
-## 🧠 Technical Approach: Maximizing Accuracy
+| Purpose | Dataset |
+| --- | --- |
+| District boundaries | `FAO/GAUL/2015/level2` |
+| Optical satellite features | `COPERNICUS/S2_SR_HARMONIZED` |
+| SAR polarization features | `COPERNICUS/S1_GRD` |
+| Rainfall context | `UCSB-CHG/CHIRPS/DAILY` |
+| Elevation/slope context | `USGS/SRTMGL1_003` |
+| Official validation labels | DES APY reports |
 
-The project evolved through three major iterations to arrive at its final state-of-the-art accuracy:
-
-### 1. Legacy Approach (The Baseline)
-*   **Method:** Simple thresholding (`max NDVI > 0.35`) over the whole season.
-*   **Problem:** Cloud contamination caused massive data gaps, and simple NDVI could not distinguish wheat from other green vegetation (mustard, trees, weeds). 
-*   **Result:** Highly inaccurate, R² of `-0.25`.
-
-### 2. Cloud-Masked Seasonal Phenology
-*   **Method:** Used Sentinel-2 Scene Classification Layer (SCL) to remove clouds. Replaced monthly composites (which had too many NaN gaps) with robust 6-week seasonal windows (Pre-season, Peak, Late). Applied a 7-rule phenological mask using NDVI, EVI, LSWI.
-*   **Result:** Massive improvement. R² turned positive (`+0.19`), but still struggled with mixed pixels on pixel-level area counting.
-
-### 3. Multivariate Ridge Regression (The Final Model)
-*   **Method:** Instead of relying entirely on counting binary "wheat" vs "non-wheat" pixels, we extract **8 macro-level spectral features** per district from GEE:
-    1. `pred_area_ha` (Phenological pixel-count base estimate)
-    2. `mean_ndvi_peak` (Average district crop vigor)
-    3. `frac_veg` (Fraction of district with green vegetation)
-    4. `mean_evi_peak`, `mean_lswi_peak` (Biomass/Moisture proxies)
-    5. `vh_change_mean` (Sentinel-1 SAR structural growth)
-    6. `mean_ndvi_max`, `mean_amplitude` (Temporal dynamics)
-    
-    We then fit an **in-sample Multivariate Ridge Regression (L2 Penalty)** on these features against the official government ground truth. 
-*   **Result:** The model learns the complex relationship between regional spectral signatures and actual farmed area, completely eliminating systematic bias and boosting R² to `0.57`.
-
----
-
-## 💻 How to Run
-
-### Prerequisites
-1. Python 3.9+
-2. A Google Earth Engine Cloud Project ID .
-3. Authenticate Earth Engine on your machine:
-   ```bash
-   earthengine authenticate
-   ```
-
-### Execution
-Run the end-to-end pipeline using the new CLI structure. This will auto-extract features from GEE, fetch ground truth, run the regression calibration, and output all metrics and maps.
+## Setup
 
 ```powershell
-python -m agritech.cli.pipeline --states Punjab Haryana --start-year 2020 --end-year 2022 --gee-project YOUR_PROJECT_ID --output-dir outputs
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+earthengine authenticate
 ```
 
-### Outputs
-Check the `outputs/` folder for:
-1. `argitechini_validation_summary.json` (Full metrics breakdown)
-2. `district_validation_calibrated.csv` (Predictions vs Actuals)
-3. `validation_error_map_2022.html` (Interactive visual map)
+Use a Google Earth Engine Cloud project that has Earth Engine enabled.
 
----
+## Run
 
-## 📈 Future Work & Research Directions
+```powershell
+python -m agritech.cli.pipeline `
+  --states Punjab Haryana `
+  --start-year 2015 `
+  --end-year 2022 `
+  --map-year 2022 `
+  --gee-project YOUR_GEE_PROJECT_ID `
+  --cloud-max 60 `
+  --reduce-scale 120 `
+  --output-dir outputs
+```
 
-While unsupervised remote sensing techniques have been pushed to their limit in this pipeline, the next phase of accuracy requires **Supervised Deep Learning / Machine Learning**:
-*   Acquiring GPS-tagged ground survey polygons for specific crops.
-*   Training Random Forest or Deep U-Nets (pixel-wise semantic segmentation).
-*   Incorporating higher temporal frequency data (e.g., PlanetScope 3m resolution).
+For a faster baseline:
+
+```powershell
+python -m agritech.cli.pipeline `
+  --states Punjab Haryana `
+  --start-year 2020 `
+  --end-year 2022 `
+  --gee-project YOUR_GEE_PROJECT_ID `
+  --use-legacy `
+  --output-dir outputs
+```
+
+## Outputs
+
+The pipeline writes files under `outputs/`:
+
+- `model_predictions_from_argitechini.csv`
+- `des_wheat_ground_truth.csv`
+- `district_validation_joined.csv`
+- `model_predictions_calibrated.csv`
+- `district_validation_calibrated.csv`
+- `spatial_holdout_validation.csv`
+- `argitechini_validation_summary.json`
+- `prediction_map_combined_<year>.html`
+- `prediction_map_punjab_<year>.html`
+- `prediction_map_haryana_<year>.html`
+- `ground_truth_wheat_area_map_<year>.html`
+- `validation_error_map_<year>.html`
+
+Open maps with:
+
+```powershell
+start .\outputs\prediction_map_combined_2022.html
+start .\outputs\validation_error_map_2022.html
+```
+
+## Model Design
+
+The production pipeline is district-level regression, not pixel-level crop
+classification. This is because the repository and provided papers do not
+include real Punjab-Haryana pixel labels or field polygons for wheat/non-wheat
+classification.
+
+Feature groups:
+
+- Optical phenology: NDVI, EVI, LSWI/NDWI, SAVI, amplitude, senescence.
+- Red-edge signal: NDRE.
+- SAR polarization: VH change, VV change, VH-VV peak contrast.
+- Climate/terrain context: CHIRPS Rabi rainfall, SRTM elevation and slope.
+- Rule-assisted area prior: phenological wheat mask multiplied by fractional vegetation cover.
+
+The calibration model is ridge regression trained against official DES APY
+district wheat area. Validation metrics are computed on held-out districts.
+
+## Evaluation
+
+Regression metrics reported in `argitechini_validation_summary.json`:
+
+- MAE
+- RMSE
+- MAPE
+- Bias
+- R2
+- Pearson correlation
+
+Classification metrics are reported as unavailable unless real pixel-level
+labels are supplied. The code does not fabricate confusion matrices or crop
+classification accuracy.
+
+## Verified Result Snapshot
+
+A real GEE run for Punjab and Haryana over 2020-2022 is documented in
+`RESULTS_2020_2022.md`.
+
+Spatial district holdout metrics from that run:
+
+- MAE: 28,344.00 ha
+- RMSE: 42,742.62 ha
+- MAPE: 31.66%
+- R2: 0.6943
+- Pearson correlation: 0.8598
+
+These metrics are not hardcoded into the pipeline. They are recorded from the
+run command shown in the results report.
+
+## Limitations
+
+- Sentinel-2 based prediction begins from the Sentinel-2 era; earlier years
+  require Landsat-era feature engineering.
+- DES APY is district-level area ground truth, not pixel-level crop labels.
+- District boundary versions can differ from DES district names, so a small
+  number of historical districts may remain unmatched.
+- Reported accuracy should be trusted only after running the pipeline for the
+  selected years and inspecting the generated summary JSON.
+
+## Future Work
+
+- Add Landsat 8/9 or Landsat archive features for pre-2015 analysis.
+- Add field-survey polygon ingestion for supervised pixel classification.
+- Add optional GEE export tasks for GeoTIFF probability/area maps.
+- Compare ridge calibration with other real-label district regression models.

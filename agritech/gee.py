@@ -1,15 +1,10 @@
-"""Google Earth Engine: initialisation and district-level wheat-area prediction.
+"""Google Earth Engine integration for district-level wheat monitoring.
 
-Provides two detection strategies:
-
-* **Legacy** – simple max-NDVI thresholding (fast, low accuracy).
-* **Advanced** (default) – multi-layer pipeline:
-    1. SCL cloud/shadow masking
-    2. Monthly median composites (Nov → Mar)
-    3. Multi-spectral indices (NDVI, EVI, LSWI, BSI)
-    4. Sentinel-1 SAR fusion (VH, VV, VH/VV)
-    5. Phenological rule-based wheat mask
-    6. Random Forest classifier trained on pseudo-labels
+The default pipeline is a research-derived, rule-assisted feature extractor:
+Sentinel-2 phenology/red-edge indices, Sentinel-1 polarization dynamics,
+CHIRPS seasonal rainfall, and SRTM terrain are aggregated to district-year
+records. The supervised step is handled at district level against DES APY
+area labels; no pixel-level crop accuracy is claimed without field labels.
 """
 
 from __future__ import annotations
@@ -18,7 +13,7 @@ from typing import Dict, List
 
 import pandas as pd
 
-from agritech.config import PRED_COLUMNS, S2_FIRST_RABI_YEAR
+from agritech.config import GEE_DATASETS, PRED_COLUMNS, RABI_WINDOWS, S2_FIRST_RABI_YEAR
 from agritech.normalize import normalize_district_name, parse_number
 
 try:
@@ -45,7 +40,7 @@ def init_ee(project: str) -> None:
 def district_fc(states: List[str]):
     """Return a GEE FeatureCollection of Indian districts for *states*."""
     return (
-        ee.FeatureCollection("FAO/GAUL/2015/level2")
+        ee.FeatureCollection(GEE_DATASETS["districts"])
         .filter(ee.Filter.eq("ADM0_NAME", "India"))
         .filter(ee.Filter.inList("ADM1_NAME", states))
     )
@@ -73,9 +68,15 @@ def _mask_s2_clouds(image):
 
 
 def _add_indices(image):
-    """Compute NDVI, EVI, LSWI, and BSI from Sentinel-2 bands."""
+    """Compute optical indices used in the papers and wheat phenology.
+
+    Sentinel-2 SR integer reflectance is scaled by 1e4. Ratio indices are
+    scale-invariant except EVI/SAVI constants, where the scaled constants are
+    used explicitly.
+    """
     b2 = image.select("B2")   # Blue
     b4 = image.select("B4")   # Red
+    b5 = image.select("B5")   # Red edge 1
     b8 = image.select("B8")   # NIR
     b11 = image.select("B11")  # SWIR-1
 
@@ -90,12 +91,26 @@ def _add_indices(image):
     # LSWI = (NIR - SWIR1) / (NIR + SWIR1)
     lswi = b8.subtract(b11).divide(b8.add(b11)).rename("LSWI")
 
+    # Gao-style NDWI/NDMI moisture signal: (NIR - SWIR1) / (NIR + SWIR1).
+    ndwi = lswi.rename("NDWI")
+
+    # Soil-adjusted vegetation index, L = 0.5. Scale L by 1e4 for S2 SR.
+    savi = (
+        b8.subtract(b4)
+        .multiply(1.5)
+        .divide(b8.add(b4).add(5000))
+        .rename("SAVI")
+    )
+
+    # Red-edge index highlighted by the nitrogen-monitoring paper.
+    ndre = b8.subtract(b5).divide(b8.add(b5)).rename("NDRE")
+
     # BSI = ((SWIR1 + Red) - (NIR + Blue)) / ((SWIR1 + Red) + (NIR + Blue))
     bsi_num = b11.add(b4).subtract(b8.add(b2))
     bsi_den = b11.add(b4).add(b8).add(b2)
     bsi = bsi_num.divide(bsi_den).rename("BSI")
 
-    return image.addBands([ndvi, evi, lswi, bsi])
+    return image.addBands([ndvi, evi, lswi, ndwi, savi, ndre, bsi])
 
 
 def _monthly_composite(collection, year, month, duration_days=31):
@@ -106,18 +121,19 @@ def _monthly_composite(collection, year, month, duration_days=31):
     return monthly.median()
 
 
+def _prop_float(properties: Dict[str, object], key: str) -> float:
+    """Safely convert an Earth Engine feature property to float."""
+    value = properties.get(key)
+    return float(value) if value is not None else float("nan")
+
+
 def _build_optical_features(fc_geom, year_start: int, cloud_max: float):
     """Build a 20-band optical feature stack from monthly S2 composites.
 
-    Returns an ee.Image with bands:
-        NDVI_nov, EVI_nov, LSWI_nov, BSI_nov,
-        NDVI_dec, EVI_dec, LSWI_dec, BSI_dec,
-        NDVI_jan, EVI_jan, LSWI_jan, BSI_jan,
-        NDVI_feb, EVI_feb, LSWI_feb, BSI_feb,
-        NDVI_mar, EVI_mar, LSWI_mar, BSI_mar
+    Returns an ee.Image with monthly spectral index bands.
     """
     s2 = (
-        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        ee.ImageCollection(GEE_DATASETS["sentinel2_sr"])
         .filterBounds(fc_geom)
         .filterDate(f"{year_start}-10-15", f"{year_start + 1}-04-15")
         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", cloud_max))
@@ -125,7 +141,7 @@ def _build_optical_features(fc_geom, year_start: int, cloud_max: float):
         .map(_add_indices)
     )
 
-    indices = ["NDVI", "EVI", "LSWI", "BSI"]
+    indices = ["NDVI", "EVI", "LSWI", "NDWI", "SAVI", "NDRE", "BSI"]
     months = [
         ("nov", year_start, 11),
         ("dec", year_start, 12),
@@ -157,7 +173,7 @@ def _build_sar_features(fc_geom, year_start: int):
     Also computes VH/VV cross-ratio for peak month.
     """
     s1 = (
-        ee.ImageCollection("COPERNICUS/S1_GRD")
+        ee.ImageCollection(GEE_DATASETS["sentinel1_grd"])
         .filterBounds(fc_geom)
         .filter(ee.Filter.eq("instrumentMode", "IW"))
         .filter(
@@ -195,6 +211,35 @@ def _build_sar_features(fc_geom, year_start: int):
     bands.append(vh_vv)
 
     return ee.Image.cat(bands)
+
+
+def _season_dates(year_start: int, window_name: str) -> tuple[str, str]:
+    """Return ISO dates for a named Rabi window."""
+    start_mmdd, end_mmdd = RABI_WINDOWS[window_name]
+    start_year = year_start if start_mmdd[:2] >= "10" else year_start + 1
+    end_year = year_start if end_mmdd[:2] >= "10" else year_start + 1
+    return f"{start_year}-{start_mmdd}", f"{end_year}-{end_mmdd}"
+
+
+def _build_context_features(fc_geom, year_start: int):
+    """Build rainfall and terrain context features from public GEE datasets."""
+    season_start, season_end = _season_dates(year_start, "season")
+    rainfall = (
+        ee.ImageCollection(GEE_DATASETS["chirps_daily"])
+        .filterBounds(fc_geom)
+        .filterDate(season_start, season_end)
+        .select("precipitation")
+        .sum()
+        .rename("season_precip_mm")
+    )
+
+    elevation = ee.Image(GEE_DATASETS["srtm"]).select("elevation")
+    slope = ee.Terrain.slope(elevation).rename("mean_slope_deg")
+    return ee.Image.cat([
+        rainfall,
+        elevation.rename("mean_elevation_m"),
+        slope,
+    ])
 
 
 # ======================================================================
@@ -385,30 +430,39 @@ def _estimate_year_advanced(
     )
 
     # ---- Optical: cloud-masked S2 ----
+    season_start, season_end = _season_dates(year_start, "season")
+    sowing_start, sowing_end = _season_dates(year_start, "sowing")
+    peak_start, peak_end = _season_dates(year_start, "peak")
+    late_start, late_end = _season_dates(year_start, "late")
+
     s2 = (
-        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        ee.ImageCollection(GEE_DATASETS["sentinel2_sr"])
         .filterBounds(fc_geom)
-        .filterDate(f"{year_start}-10-15", f"{year_start + 1}-04-15")
+        .filterDate(season_start, season_end)
         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", cloud_max))
         .map(_mask_s2_clouds)
         .map(_add_indices)
     )
+    img_count = int(s2.size().getInfo())
+    if img_count == 0:
+        print(
+            f"[WARN] No usable Sentinel-2 images for {year_start}-{year_start + 1}. "
+            "Skipping this year."
+        )
+        return pd.DataFrame(columns=PRED_COLUMNS)
 
     # ---- Seasonal optical composites ----
-    pre = s2.filterDate(
-        f"{year_start}-11-01", f"{year_start}-12-15"
-    ).median()
-    peak = s2.filterDate(
-        f"{year_start + 1}-01-01", f"{year_start + 1}-02-28"
-    ).median()
-    late = s2.filterDate(
-        f"{year_start + 1}-03-01", f"{year_start + 1}-04-10"
-    ).median()
+    pre = s2.filterDate(sowing_start, sowing_end).median()
+    peak = s2.filterDate(peak_start, peak_end).median()
+    late = s2.filterDate(late_start, late_end).median()
 
     ndvi_pre = pre.select("NDVI").rename("NDVI_pre")
     ndvi_peak = peak.select("NDVI").rename("NDVI_peak")
     evi_peak = peak.select("EVI").rename("EVI_peak")
     lswi_peak = peak.select("LSWI").rename("LSWI_peak")
+    ndwi_peak = peak.select("NDWI").rename("NDWI_peak")
+    savi_peak = peak.select("SAVI").rename("SAVI_peak")
+    ndre_peak = peak.select("NDRE").rename("NDRE_peak")
     ndvi_late = late.select("NDVI").rename("NDVI_late")
     ndvi_max = s2.select("NDVI").max().rename("NDVI_max")
 
@@ -418,7 +472,7 @@ def _estimate_year_advanced(
         f"{year_start}-{year_start + 1}..."
     )
     s1 = (
-        ee.ImageCollection("COPERNICUS/S1_GRD")
+        ee.ImageCollection(GEE_DATASETS["sentinel1_grd"])
         .filterBounds(fc_geom)
         .filter(ee.Filter.eq("instrumentMode", "IW"))
         .filter(
@@ -430,15 +484,11 @@ def _estimate_year_advanced(
         .filter(ee.Filter.eq("orbitProperties_pass", "ASCENDING"))
         .select(["VH", "VV"])
     )
-    s1_pre = s1.filterDate(
-        f"{year_start}-11-01", f"{year_start}-12-15"
-    ).median()
-    s1_peak = s1.filterDate(
-        f"{year_start + 1}-01-01", f"{year_start + 1}-02-28"
-    ).median()
-    vh_change = s1_peak.select("VH").subtract(
-        s1_pre.select("VH")
-    ).rename("VH_change")
+    s1_pre = s1.filterDate(sowing_start, sowing_end).median()
+    s1_peak = s1.filterDate(peak_start, peak_end).median()
+    vh_change = s1_peak.select("VH").subtract(s1_pre.select("VH")).rename("VH_change")
+    vv_change = s1_peak.select("VV").subtract(s1_pre.select("VV")).rename("VV_change")
+    vh_vv_peak = s1_peak.select("VH").subtract(s1_peak.select("VV")).rename("VH_VV_peak")
 
     # ---- Phenological wheat classification (for pixel-area feature) ----
     amplitude = ndvi_peak.subtract(ndvi_pre)
@@ -457,6 +507,7 @@ def _estimate_year_advanced(
         .And(senescence.gt(0.10))
         .And(evi_peak.gt(0.22))
         .And(lswi_peak.gt(-0.05))
+        .And(ndre_peak.gt(0.10))
     )
 
     # Sub-pixel fractional cover
@@ -485,10 +536,16 @@ def _estimate_year_advanced(
         ndvi_peak.rename("mean_ndvi_peak"),
         evi_peak.rename("mean_evi_peak"),
         lswi_peak.rename("mean_lswi_peak"),
+        ndwi_peak.rename("mean_ndwi_peak"),
+        savi_peak.rename("mean_savi_peak"),
+        ndre_peak.rename("mean_ndre_peak"),
         veg_mask,
         vh_change.rename("vh_change_mean"),
+        vv_change.rename("vv_change_mean"),
+        vh_vv_peak.rename("vh_vv_peak_mean"),
         ndvi_max.rename("mean_ndvi_max"),
         amplitude.rename("mean_amplitude"),
+        _build_context_features(fc_geom, year_start),
     ])
 
     # Reduce to district level
@@ -544,14 +601,22 @@ def _estimate_year_advanced(
                 "district_norm": normalize_district_name(district),
                 "year_start": int(year_start),
                 "year_label": f"{year_start}-{year_start + 1}",
-                "pred_area_ha": float(prop.get("pixel_area_ha_sum", 0) or 0),
-                "mean_ndvi_peak": float(prop.get("mean_ndvi_peak_mean", 0) or 0),
-                "mean_evi_peak": float(prop.get("mean_evi_peak_mean", 0) or 0),
-                "mean_lswi_peak": float(prop.get("mean_lswi_peak_mean", 0) or 0),
-                "frac_veg": float(prop.get("veg_frac_mean", 0) or 0),
-                "vh_change_mean": float(prop.get("vh_change_mean_mean", 0) or 0),
-                "mean_ndvi_max": float(prop.get("mean_ndvi_max_mean", 0) or 0),
-                "mean_amplitude": float(prop.get("mean_amplitude_mean", 0) or 0),
+                "pred_area_ha": _prop_float(prop, "pixel_area_ha_sum"),
+                "mean_ndvi_peak": _prop_float(prop, "mean_ndvi_peak_mean"),
+                "mean_evi_peak": _prop_float(prop, "mean_evi_peak_mean"),
+                "mean_lswi_peak": _prop_float(prop, "mean_lswi_peak_mean"),
+                "mean_ndwi_peak": _prop_float(prop, "mean_ndwi_peak_mean"),
+                "mean_savi_peak": _prop_float(prop, "mean_savi_peak_mean"),
+                "mean_ndre_peak": _prop_float(prop, "mean_ndre_peak_mean"),
+                "frac_veg": _prop_float(prop, "veg_frac_mean"),
+                "vh_change_mean": _prop_float(prop, "vh_change_mean_mean"),
+                "vv_change_mean": _prop_float(prop, "vv_change_mean_mean"),
+                "vh_vv_peak_mean": _prop_float(prop, "vh_vv_peak_mean_mean"),
+                "mean_ndvi_max": _prop_float(prop, "mean_ndvi_max_mean"),
+                "mean_amplitude": _prop_float(prop, "mean_amplitude_mean"),
+                "season_precip_mm": _prop_float(prop, "season_precip_mm_mean"),
+                "mean_elevation_m": _prop_float(prop, "mean_elevation_m_mean"),
+                "mean_slope_deg": _prop_float(prop, "mean_slope_deg_mean"),
             }
         )
 
@@ -575,7 +640,7 @@ def _estimate_year_legacy(
     end_date = f"{year_start + 1}-04-30"
 
     s2 = (
-        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        ee.ImageCollection(GEE_DATASETS["sentinel2_sr"])
         .filterBounds(fc.geometry())
         .filterDate(start_date, end_date)
         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", cloud_max))
@@ -712,7 +777,11 @@ def generate_predictions(
             f"{start_year}-{end_year}. Use end-year >= {S2_FIRST_RABI_YEAR}."
         )
 
-    method = "LEGACY (NDVI threshold)" if use_legacy else "ADVANCED (RF + phenology + SAR)"
+    method = (
+        "LEGACY (NDVI threshold)"
+        if use_legacy
+        else "ADVANCED (phenology + red-edge + SAR + rainfall + terrain)"
+    )
     print(f"[INFO] Prediction method: {method}")
 
     all_frames = []

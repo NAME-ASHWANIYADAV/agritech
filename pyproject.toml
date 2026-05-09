@@ -17,10 +17,8 @@ dependencies = [
     "numpy >= 1.23",
     "pypdf >= 3.0",
     "plotly >= 5.10",
+    "earthengine-api >= 0.1.370",
 ]
-
-[project.optional-dependencies]
-gee = ["earthengine-api >= 0.1.370"]
 
 [project.scripts]
 agritech-pipeline = "agritech.cli.pipeline:main"

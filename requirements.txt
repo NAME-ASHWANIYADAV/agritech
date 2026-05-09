@@ -5,5 +5,5 @@ numpy>=1.23
 pypdf>=3.0
 plotly>=5.10
 
-# Optional: Google Earth Engine (needed for satellite predictions)
-# earthengine-api>=0.1.370
+# Google Earth Engine API (needed for satellite predictions)
+earthengine-api>=0.1.370

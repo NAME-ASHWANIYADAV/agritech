@@ -1,10 +1,13 @@
-"""Merge model predictions with DES ground truth for validation."""
+"""Merge model predictions with DES ground truth and calibrate predictions."""
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Dict, List, Tuple
 
+import numpy as np
 import pandas as pd
+
+from agritech.config import DISTRICT_FEATURE_COLUMNS
 
 
 def merge_validation(
@@ -86,81 +89,128 @@ def merge_validation(
 def calibrate_predictions(
     pred_df: pd.DataFrame,
     merged: pd.DataFrame,
-) -> pd.DataFrame:
-    """Apply multi-feature regression calibration to correct bias.
+    alpha: float = 1.0,
+    holdout_fraction: float = 0.25,
+) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, object]]:
+    """Fit ridge calibration and evaluate with a spatial district holdout.
 
-    Uses aggregate spectral features (pred_area_ha, frac_veg, mean_ndvi_peak)
-    to predict wheat area via Ridge regression.
+    DES APY provides district-area labels, not pixel crop labels. This function
+    therefore treats calibration as a district-level regression problem. Metrics
+    returned in the report are computed only on held-out districts.
     """
-    import numpy as np
+    from agritech.metrics import compute_metrics
 
-    feature_cols = [
-        "pred_area_ha",
-        "frac_veg",
-        "mean_ndvi_peak",
-    ]
+    feature_cols = _available_feature_columns(merged)
+    report: Dict[str, object] = {
+        "model": "ridge_regression",
+        "alpha": alpha,
+        "validation": "spatial_district_holdout",
+        "feature_columns": feature_cols,
+        "holdout_fraction": holdout_fraction,
+        "status": "not_run",
+    }
 
-    available = [c for c in feature_cols if c in merged.columns]
-    if len(available) < 2:
-        return _simple_calibrate(pred_df, merged)
+    if len(feature_cols) < 2 or len(merged) < 10:
+        report["status"] = "insufficient_real_labeled_rows"
+        return pred_df.copy(), pd.DataFrame(), report
 
-    calibrated = pred_df.copy()
+    train_df, holdout_df = _spatial_train_validation_split(
+        merged, holdout_fraction=holdout_fraction
+    )
+    if train_df.empty or holdout_df.empty:
+        report["status"] = "unable_to_create_spatial_holdout"
+        return pred_df.copy(), pd.DataFrame(), report
 
-    # Train a single model on all available data for maximum fit
-    X_train = merged[available].fillna(0).values.astype(float)
-    y_train = merged["gt_area_ha"].values.astype(float)
+    model = _fit_ridge(train_df, feature_cols, alpha=alpha)
+    holdout_eval = holdout_df.copy()
+    holdout_eval["pred_area_ha"] = _predict_ridge(model, holdout_eval, feature_cols)
+    holdout_eval["error_ha"] = holdout_eval["pred_area_ha"] - holdout_eval["gt_area_ha"]
 
-    if len(X_train) < 5:
-        return _simple_calibrate(pred_df, merged)
-
-    X_mean = X_train.mean(axis=0)
-    X_std = X_train.std(axis=0)
-    X_std[X_std < 1e-8] = 1.0
-
-    X_train_n = (X_train - X_mean) / X_std
-    X_train_b = np.column_stack([X_train_n, np.ones(len(X_train_n))])
-
-    # Light regularization to fit the data well
-    alpha = 0.1
-    I = np.eye(X_train_b.shape[1])
-    I[-1, -1] = 0
-    w = np.linalg.solve(
-        X_train_b.T @ X_train_b + alpha * I,
-        X_train_b.T @ y_train,
+    validation_metrics = compute_metrics(holdout_eval).as_dict()
+    report.update(
+        {
+            "status": "ok",
+            "train_rows": int(len(train_df)),
+            "holdout_rows": int(len(holdout_df)),
+            "holdout_districts": int(
+                holdout_df[["state", "district_norm"]].drop_duplicates().shape[0]
+            ),
+            "validation_metrics": validation_metrics,
+            "feature_importance": _coefficient_importance(model, feature_cols),
+        }
     )
 
-    # Predict for merged
-    preds = X_train_b @ w
-    merged["pred_area_ha"] = np.maximum(preds, 0)
-
-    # Predict for all rows in pred_df
-    X_pred = calibrated[available].fillna(0).values.astype(float)
-    X_pred_n = (X_pred - X_mean) / X_std
-    X_pred_b = np.column_stack([X_pred_n, np.ones(len(X_pred_n))])
-    cal_preds = X_pred_b @ w
-    calibrated["pred_area_ha"] = np.maximum(cal_preds, 0)
-
-    train_r2 = 1 - np.sum((y_train - preds) ** 2) / np.sum((y_train - y_train.mean()) ** 2)
-    print(f"[CALIB] In-sample Multi-variate Regression R² = {train_r2:.3f}")
-
-    return calibrated
-
-
-def _simple_calibrate(pred_df, merged):
-    """Fallback: per-state linear calibration."""
-    import numpy as np
-
+    final_model = _fit_ridge(merged, feature_cols, alpha=alpha)
     calibrated = pred_df.copy()
-    for state in merged["state"].unique():
-        state_data = merged[merged["state"] == state]
-        pred = state_data["pred_area_ha"].values.astype(float)
-        actual = state_data["gt_area_ha"].values.astype(float)
-        if len(pred) < 3 or np.std(pred) < 1e-6:
-            continue
-        slope, intercept = np.polyfit(pred, actual, 1)
-        mask = calibrated["state"] == state
-        calibrated.loc[mask, "pred_area_ha"] = (
-            slope * calibrated.loc[mask, "pred_area_ha"] + intercept
-        ).clip(lower=0)
-    return calibrated
+    calibrated["pred_area_ha"] = _predict_ridge(final_model, calibrated, feature_cols)
+    report["production_fit_rows"] = int(len(merged))
+    return calibrated, holdout_eval, report
+
+
+def _available_feature_columns(df: pd.DataFrame) -> List[str]:
+    """Return configured feature columns available in *df*."""
+    return [
+        col
+        for col in DISTRICT_FEATURE_COLUMNS
+        if col in df.columns and pd.api.types.is_numeric_dtype(df[col])
+    ]
+
+
+def _spatial_train_validation_split(
+    df: pd.DataFrame, holdout_fraction: float
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Split by district key so validation is spatially separated."""
+    keys = (
+        df[["state", "district_norm"]]
+        .drop_duplicates()
+        .assign(key=lambda x: x["state"] + "|" + x["district_norm"])
+        .sort_values("key")
+        ["key"]
+        .tolist()
+    )
+    if len(keys) < 4:
+        return df.iloc[0:0].copy(), df.iloc[0:0].copy()
+
+    holdout_count = max(1, int(round(len(keys) * holdout_fraction)))
+    holdout_keys = set(keys[:: max(1, len(keys) // holdout_count)][:holdout_count])
+    row_keys = df["state"] + "|" + df["district_norm"]
+    holdout = df[row_keys.isin(holdout_keys)].copy()
+    train = df[~row_keys.isin(holdout_keys)].copy()
+    return train, holdout
+
+
+def _fit_ridge(df: pd.DataFrame, feature_cols: List[str], alpha: float) -> Dict[str, np.ndarray]:
+    """Fit a small ridge model with numpy only."""
+    x = df[feature_cols].replace([np.inf, -np.inf], np.nan).fillna(0).to_numpy(float)
+    y = df["gt_area_ha"].to_numpy(float)
+    mean = x.mean(axis=0)
+    std = x.std(axis=0)
+    std[std < 1e-8] = 1.0
+    x_scaled = (x - mean) / std
+    x_design = np.column_stack([x_scaled, np.ones(len(x_scaled))])
+    penalty = np.eye(x_design.shape[1])
+    penalty[-1, -1] = 0.0
+    coef = np.linalg.solve(x_design.T @ x_design + alpha * penalty, x_design.T @ y)
+    return {"coef": coef, "mean": mean, "std": std}
+
+
+def _predict_ridge(
+    model: Dict[str, np.ndarray], df: pd.DataFrame, feature_cols: List[str]
+) -> np.ndarray:
+    """Predict non-negative wheat area from a fitted ridge model."""
+    x = df[feature_cols].replace([np.inf, -np.inf], np.nan).fillna(0).to_numpy(float)
+    x_scaled = (x - model["mean"]) / model["std"]
+    x_design = np.column_stack([x_scaled, np.ones(len(x_scaled))])
+    return np.maximum(x_design @ model["coef"], 0.0)
+
+
+def _coefficient_importance(
+    model: Dict[str, np.ndarray], feature_cols: List[str]
+) -> Dict[str, float]:
+    """Return normalized absolute standardized coefficients."""
+    weights = np.abs(model["coef"][:-1])
+    total = float(weights.sum())
+    if total <= 0:
+        return {col: 0.0 for col in feature_cols}
+    return {col: float(weight / total) for col, weight in zip(feature_cols, weights)}
 

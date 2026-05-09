@@ -12,6 +12,7 @@ build/
 
 # Runtime outputs
 outputs/
+outputs_*/
 
 # IDE
 .vscode/
