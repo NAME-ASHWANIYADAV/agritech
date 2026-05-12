@@ -98,6 +98,9 @@ def calibrate_predictions(
         "pred_area_ha",
         "frac_veg",
         "mean_ndvi_peak",
+        # Paper 6: soil-moisture-adjusted SAR features
+        "mean_vh_adjusted",
+        "mean_vh_adj_change",
     ]
 
     available = [c for c in feature_cols if c in merged.columns]

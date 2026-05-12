@@ -440,6 +440,30 @@ def _estimate_year_advanced(
         s1_pre.select("VH")
     ).rename("VH_change")
 
+    # ---- Paper 6: Soil-moisture-adjusted VH (Wang et al., 2023) ----
+    # VV mainly responds to soil moisture, VH to soil + vegetation.
+    # Remove soil moisture contribution from VH using VV baseline.
+    # Step 1: Convert dB to linear
+    vv_peak_lin = ee.Image(10).pow(s1_peak.select("VV").divide(10))
+    vh_peak_lin = ee.Image(10).pow(s1_peak.select("VH").divide(10))
+    vv_pre_lin = ee.Image(10).pow(s1_pre.select("VV").divide(10))
+
+    # Step 2: VV deviation from dry baseline (pre-season ~ dry soil)
+    # delta_vv = (vv_peak - vv_pre) / vv_peak  (fractional soil moisture change)
+    delta_vv = vv_peak_lin.subtract(vv_pre_lin).divide(
+        vv_peak_lin.max(0.0001)
+    ).clamp(-0.5, 0.5)
+
+    # Step 3: Adjust VH by removing soil moisture contribution
+    # vh_adj = (1 - delta_vv) * vh_peak  (in linear domain)
+    vh_adj_lin = ee.Image(1).subtract(delta_vv).multiply(vh_peak_lin)
+    vh_adjusted = vh_adj_lin.max(0.0001).log10().multiply(10).rename("VH_adjusted")
+
+    # VH_adjusted change from pre-season (vegetation-only change)
+    vh_adj_change = vh_adjusted.subtract(
+        s1_pre.select("VH")
+    ).rename("VH_adj_change")
+
     # ---- Phenological wheat classification (for pixel-area feature) ----
     amplitude = ndvi_peak.subtract(ndvi_pre)
     senescence = ndvi_peak.subtract(ndvi_late)
@@ -489,6 +513,9 @@ def _estimate_year_advanced(
         vh_change.rename("vh_change_mean"),
         ndvi_max.rename("mean_ndvi_max"),
         amplitude.rename("mean_amplitude"),
+        # Paper 6: soil-moisture-adjusted SAR features
+        vh_adjusted.rename("mean_vh_adjusted"),
+        vh_adj_change.rename("mean_vh_adj_change"),
     ])
 
     # Reduce to district level
@@ -552,6 +579,9 @@ def _estimate_year_advanced(
                 "vh_change_mean": float(prop.get("vh_change_mean_mean", 0) or 0),
                 "mean_ndvi_max": float(prop.get("mean_ndvi_max_mean", 0) or 0),
                 "mean_amplitude": float(prop.get("mean_amplitude_mean", 0) or 0),
+                # Paper 6: adjusted SAR features
+                "mean_vh_adjusted": float(prop.get("mean_vh_adjusted_mean", 0) or 0),
+                "mean_vh_adj_change": float(prop.get("mean_vh_adj_change_mean", 0) or 0),
             }
         )
 
