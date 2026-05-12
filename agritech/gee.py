@@ -73,8 +73,13 @@ def _mask_s2_clouds(image):
 
 
 def _add_indices(image):
-    """Compute NDVI, EVI, LSWI, and BSI from Sentinel-2 bands."""
+    """Compute NDVI, EVI, LSWI, BSI, and NDWI from Sentinel-2 bands.
+
+    Paper 3 (Rauf et al., 2022): Added NDWI for water body detection
+    and spectral unmixing support.
+    """
     b2 = image.select("B2")   # Blue
+    b3 = image.select("B3")   # Green
     b4 = image.select("B4")   # Red
     b8 = image.select("B8")   # NIR
     b11 = image.select("B11")  # SWIR-1
@@ -82,7 +87,6 @@ def _add_indices(image):
     ndvi = b8.subtract(b4).divide(b8.add(b4)).rename("NDVI")
 
     # EVI = 2.5 * (NIR - Red) / (NIR + 6*Red - 7.5*Blue + 1e4)
-    # Sentinel-2 SR values are scaled by 1e4, so the L constant = 1e4
     evi_num = b8.subtract(b4).multiply(2.5)
     evi_den = b8.add(b4.multiply(6)).subtract(b2.multiply(7.5)).add(1e4)
     evi = evi_num.divide(evi_den).rename("EVI")
@@ -95,7 +99,10 @@ def _add_indices(image):
     bsi_den = b11.add(b4).add(b8).add(b2)
     bsi = bsi_num.divide(bsi_den).rename("BSI")
 
-    return image.addBands([ndvi, evi, lswi, bsi])
+    # Paper 3: NDWI = (Green - NIR) / (Green + NIR)
+    ndwi = b3.subtract(b8).divide(b3.add(b8)).rename("NDWI")
+
+    return image.addBands([ndvi, evi, lswi, bsi, ndwi])
 
 
 def _monthly_composite(collection, year, month, duration_days=31):
@@ -459,16 +466,38 @@ def _estimate_year_advanced(
         .And(lswi_peak.gt(-0.05))
     )
 
-    # Sub-pixel fractional cover
-    ndvi_soil = 0.15
-    ndvi_veg = 0.80
-    wheat_frac = (
-        ndvi_peak.subtract(ndvi_soil)
-        .divide(ndvi_veg - ndvi_soil)
-        .clamp(0.0, 1.0)
-    )
+    # ---- Paper 3: Spectral Unmixing for sub-pixel fraction ----
+    # Instead of simple NDVI linear interpolation, use constrained
+    # Linear Mixing Model (LMM) with vegetation/soil/water endmembers.
+    # This gives more accurate fractional area estimates especially
+    # in mixed-pixel regions (UP, Haryana).
+    unmix_bands = ['B2', 'B3', 'B4', 'B8', 'B11']
+    peak_unmix = peak.select(unmix_bands)
 
-    # Pixel-based area (one feature)
+    # Define endmembers as ee.List of ee.List (spectral signatures)
+    # Values based on typical Sentinel-2 SR reflectance (scaled by 1e4)
+    # Vegetation: high NIR, low Red
+    # Soil: moderate all bands
+    # Water: low reflectance, decreasing with wavelength
+    endmembers = ee.List([
+        ee.List([600, 1100, 500, 4500, 1800]),   # Vegetation
+        ee.List([1400, 1600, 1800, 2200, 3000]),  # Bare Soil
+        ee.List([800, 900, 700, 400, 200]),        # Water
+    ])
+
+    # Constrained unmixing: fractions sum to 1, non-negative
+    fractions = peak_unmix.unmix(
+        endmembers=endmembers,
+        sumToOne=True,
+        nonNegative=True
+    ).rename(['veg_unmix', 'soil_unmix', 'water_unmix'])
+
+    veg_fraction = fractions.select('veg_unmix')
+
+    # Use unmixed vegetation fraction instead of simple NDVI interpolation
+    wheat_frac = veg_fraction.clamp(0.0, 1.0)
+
+    # Pixel-based area using unmixed fraction
     pixel_area = (
         wheat_mask.multiply(wheat_frac)
         .multiply(ee.Image.pixelArea())
@@ -489,6 +518,9 @@ def _estimate_year_advanced(
         vh_change.rename("vh_change_mean"),
         ndvi_max.rename("mean_ndvi_max"),
         amplitude.rename("mean_amplitude"),
+        # Paper 3: unmixed vegetation fraction (continuous, not binary)
+        veg_fraction.rename("mean_veg_unmix"),
+        fractions.select('soil_unmix').rename("mean_soil_unmix"),
     ])
 
     # Reduce to district level
@@ -552,6 +584,9 @@ def _estimate_year_advanced(
                 "vh_change_mean": float(prop.get("vh_change_mean_mean", 0) or 0),
                 "mean_ndvi_max": float(prop.get("mean_ndvi_max_mean", 0) or 0),
                 "mean_amplitude": float(prop.get("mean_amplitude_mean", 0) or 0),
+                # Paper 3: unmixing features
+                "mean_veg_unmix": float(prop.get("mean_veg_unmix_mean", 0) or 0),
+                "mean_soil_unmix": float(prop.get("mean_soil_unmix_mean", 0) or 0),
             }
         )
 

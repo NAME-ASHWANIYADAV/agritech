@@ -98,6 +98,9 @@ def calibrate_predictions(
         "pred_area_ha",
         "frac_veg",
         "mean_ndvi_peak",
+        # Paper 3: spectral unmixing features
+        "mean_veg_unmix",
+        "mean_soil_unmix",
     ]
 
     available = [c for c in feature_cols if c in merged.columns]
