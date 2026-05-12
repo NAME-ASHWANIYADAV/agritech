@@ -150,11 +150,15 @@ def _build_optical_features(fc_geom, year_start: int, cloud_max: float):
 
 
 def _build_sar_features(fc_geom, year_start: int):
-    """Build a 6-band SAR feature stack from monthly S1 composites.
+    """Build SAR feature stack from monthly S1 composites.
+
+    Paper 5 (Krishnan et al., 2023): Enhanced with DpRVI and VH/VV ratio.
+    DpRVI = 4 * VH_linear / (VV_linear + VH_linear)
+    Captures vegetation structure that NDVI misses at saturation.
 
     Returns an ee.Image with bands:
-        VH_nov, VV_nov, VH_jan, VV_jan, VH_mar, VV_mar
-    Also computes VH/VV cross-ratio for peak month.
+        VH_nov, VV_nov, VH_jan, VV_jan, VH_mar, VV_mar,
+        VH_VV_jan, DpRVI_nov, DpRVI_jan, DpRVI_mar
     """
     s1 = (
         ee.ImageCollection("COPERNICUS/S1_GRD")
@@ -184,7 +188,16 @@ def _build_sar_features(fc_geom, year_start: int):
         bands.append(monthly.select("VH").rename(f"VH_{suffix}"))
         bands.append(monthly.select("VV").rename(f"VV_{suffix}"))
 
-    # Cross-ratio for peak month (Jan)
+        # Paper 5: DpRVI = 4 * VH_lin / (VV_lin + VH_lin)
+        # S1 GRD is in dB, convert to linear: linear = 10^(dB/10)
+        vv_lin = ee.Image(10).pow(monthly.select("VV").divide(10))
+        vh_lin = ee.Image(10).pow(monthly.select("VH").divide(10))
+        dprvi = vh_lin.multiply(4).divide(
+            vv_lin.add(vh_lin).max(0.0001)
+        ).rename(f"DpRVI_{suffix}")
+        bands.append(dprvi)
+
+    # Cross-ratio for peak month (Jan) in dB scale
     jan_comp = s1.filterDate(
         ee.Date.fromYMD(year_start + 1, 1, 1),
         ee.Date.fromYMD(year_start + 1, 2, 1),
@@ -440,6 +453,23 @@ def _estimate_year_advanced(
         s1_pre.select("VH")
     ).rename("VH_change")
 
+    # Paper 5: DpRVI for peak and pre-season
+    # DpRVI = 4 * VH_lin / (VV_lin + VH_lin)
+    vv_peak_lin = ee.Image(10).pow(s1_peak.select("VV").divide(10))
+    vh_peak_lin = ee.Image(10).pow(s1_peak.select("VH").divide(10))
+    dprvi_peak = vh_peak_lin.multiply(4).divide(
+        vv_peak_lin.add(vh_peak_lin).max(0.0001)
+    ).rename("DpRVI_peak")
+
+    vv_pre_lin = ee.Image(10).pow(s1_pre.select("VV").divide(10))
+    vh_pre_lin = ee.Image(10).pow(s1_pre.select("VH").divide(10))
+    dprvi_pre = vh_pre_lin.multiply(4).divide(
+        vv_pre_lin.add(vh_pre_lin).max(0.0001)
+    ).rename("DpRVI_pre")
+
+    # DpRVI temporal change: wheat shows strong increase Nov->Jan
+    dprvi_change = dprvi_peak.subtract(dprvi_pre).rename("DpRVI_change")
+
     # ---- Phenological wheat classification (for pixel-area feature) ----
     amplitude = ndvi_peak.subtract(ndvi_pre)
     senescence = ndvi_peak.subtract(ndvi_late)
@@ -489,6 +519,9 @@ def _estimate_year_advanced(
         vh_change.rename("vh_change_mean"),
         ndvi_max.rename("mean_ndvi_max"),
         amplitude.rename("mean_amplitude"),
+        # Paper 5: SAR vegetation index features
+        dprvi_peak.rename("mean_dprvi_peak"),
+        dprvi_change.rename("mean_dprvi_change"),
     ])
 
     # Reduce to district level
@@ -552,6 +585,9 @@ def _estimate_year_advanced(
                 "vh_change_mean": float(prop.get("vh_change_mean_mean", 0) or 0),
                 "mean_ndvi_max": float(prop.get("mean_ndvi_max_mean", 0) or 0),
                 "mean_amplitude": float(prop.get("mean_amplitude_mean", 0) or 0),
+                # Paper 5: SAR vegetation index features
+                "mean_dprvi_peak": float(prop.get("mean_dprvi_peak_mean", 0) or 0),
+                "mean_dprvi_change": float(prop.get("mean_dprvi_change_mean", 0) or 0),
             }
         )
 
