@@ -440,6 +440,42 @@ def _estimate_year_advanced(
         s1_pre.select("VH")
     ).rename("VH_change")
 
+    # ---- Paper 8: Climate Features from ERA5 (Shojaeezadeh 2025) ----
+    # GDD_sum is #1 feature (importance=7.7), DTR is #2 (7.5)
+    # Climate features outrank ALL optical features for phenology
+    era5 = ee.ImageCollection('ECMWF/ERA5_LAND/DAILY_AGGR')
+
+    # GDD: Growing Degree Days (cumulative from Nov to Feb)
+    # GDD_daily = max(0, (T_max + T_min)/2 - T_base)
+    # T_base = 5°C for Indian wheat
+    era5_season = era5.filterDate(
+        f"{year_start}-11-01", f"{year_start + 1}-02-28"
+    ).filterBounds(fc_geom)
+
+    def _daily_gdd(img):
+        t_max = img.select('temperature_2m_max').subtract(273.15)
+        t_min = img.select('temperature_2m_min').subtract(273.15)
+        t_avg = t_max.add(t_min).divide(2)
+        gdd = t_avg.subtract(5.0).max(0)
+        return gdd.rename('GDD').copyProperties(img, ['system:time_start'])
+
+    gdd_sum = era5_season.map(_daily_gdd).sum().rename('GDD_sum')
+
+    # DTR: Diurnal Temperature Range at peak (Jan-Feb average)
+    era5_peak = era5.filterDate(
+        f"{year_start + 1}-01-01", f"{year_start + 1}-02-28"
+    ).filterBounds(fc_geom)
+    dtr = era5_peak.map(
+        lambda img: img.select('temperature_2m_max').subtract(
+            img.select('temperature_2m_min')
+        ).rename('DTR')
+    ).mean()
+
+    # Cumulative precipitation (Nov-Feb)
+    precip_sum = era5_season.select(
+        'total_precipitation_sum'
+    ).sum().rename('Precip_sum')
+
     # ---- Phenological wheat classification (for pixel-area feature) ----
     amplitude = ndvi_peak.subtract(ndvi_pre)
     senescence = ndvi_peak.subtract(ndvi_late)
@@ -489,6 +525,10 @@ def _estimate_year_advanced(
         vh_change.rename("vh_change_mean"),
         ndvi_max.rename("mean_ndvi_max"),
         amplitude.rename("mean_amplitude"),
+        # Paper 8: climate features (top 3 most important)
+        gdd_sum.rename("mean_gdd_sum"),
+        dtr.rename("mean_dtr"),
+        precip_sum.rename("mean_precip_sum"),
     ])
 
     # Reduce to district level
@@ -552,6 +592,10 @@ def _estimate_year_advanced(
                 "vh_change_mean": float(prop.get("vh_change_mean_mean", 0) or 0),
                 "mean_ndvi_max": float(prop.get("mean_ndvi_max_mean", 0) or 0),
                 "mean_amplitude": float(prop.get("mean_amplitude_mean", 0) or 0),
+                # Paper 8: climate features
+                "mean_gdd_sum": float(prop.get("mean_gdd_sum_mean", 0) or 0),
+                "mean_dtr": float(prop.get("mean_dtr_mean", 0) or 0),
+                "mean_precip_sum": float(prop.get("mean_precip_sum_mean", 0) or 0),
             }
         )
 

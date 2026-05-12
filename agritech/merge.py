@@ -98,6 +98,10 @@ def calibrate_predictions(
         "pred_area_ha",
         "frac_veg",
         "mean_ndvi_peak",
+        # Paper 8: climate features (top importance)
+        "mean_gdd_sum",
+        "mean_dtr",
+        "mean_precip_sum",
     ]
 
     available = [c for c in feature_cols if c in merged.columns]
