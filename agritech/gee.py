@@ -442,32 +442,34 @@ def _estimate_year_advanced(
 
     # ---- Paper 8: Climate Features from ERA5 (Shojaeezadeh 2025) ----
     # GDD_sum is #1 feature (importance=7.7), DTR is #2 (7.5)
-    # Climate features outrank ALL optical features for phenology
-    era5 = ee.ImageCollection('ECMWF/ERA5_LAND/DAILY_AGGR')
+    # Using MONTHLY_AGGR to avoid GEE computation timeouts on large states
+    era5m = ee.ImageCollection('ECMWF/ERA5_LAND/MONTHLY_AGGR')
 
-    # GDD: Growing Degree Days (cumulative from Nov to Feb)
-    # GDD_daily = max(0, (T_max + T_min)/2 - T_base)
-    # T_base = 5°C for Indian wheat
-    era5_season = era5.filterDate(
-        f"{year_start}-11-01", f"{year_start + 1}-02-28"
+    # Monthly averages for the wheat season (Nov-Feb)
+    era5_season = era5m.filterDate(
+        f"{year_start}-11-01", f"{year_start + 1}-03-01"
     ).filterBounds(fc_geom)
 
-    def _daily_gdd(img):
-        t_max = img.select('temperature_2m_max').subtract(273.15)
-        t_min = img.select('temperature_2m_min').subtract(273.15)
-        t_avg = t_max.add(t_min).divide(2)
-        gdd = t_avg.subtract(5.0).max(0)
+    # GDD approximation from monthly mean temperature
+    # GDD_monthly ≈ max(0, T_mean - T_base) × 30 days
+    def _monthly_gdd(img):
+        # temperature_2m is monthly mean in K
+        t_mean = img.select('temperature_2m').subtract(273.15)
+        gdd = t_mean.subtract(5.0).max(0).multiply(30)
         return gdd.rename('GDD').copyProperties(img, ['system:time_start'])
 
-    gdd_sum = era5_season.map(_daily_gdd).sum().rename('GDD_sum')
+    gdd_sum = era5_season.map(_monthly_gdd).sum().rename('GDD_sum')
 
-    # DTR: Diurnal Temperature Range at peak (Jan-Feb average)
-    era5_peak = era5.filterDate(
-        f"{year_start + 1}-01-01", f"{year_start + 1}-02-28"
+    # DTR: Diurnal Temperature Range (peak season Jan-Feb)
+    era5_peak = era5m.filterDate(
+        f"{year_start + 1}-01-01", f"{year_start + 1}-03-01"
     ).filterBounds(fc_geom)
+
+    # Use dewpoint depression as DTR proxy (always available in monthly)
+    # DTR ≈ T_2m - T_dewpoint (approximation)
     dtr = era5_peak.map(
-        lambda img: img.select('temperature_2m_max').subtract(
-            img.select('temperature_2m_min')
+        lambda img: img.select('temperature_2m').subtract(
+            img.select('dewpoint_temperature_2m')
         ).rename('DTR')
     ).mean()
 
