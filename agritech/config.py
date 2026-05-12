@@ -24,6 +24,7 @@ DISTRICT_GEOJSON_URL = (
 STATE_CODES: Dict[str, int] = {
     "Punjab": 3,
     "Haryana": 6,
+    "Uttar Pradesh": 9,
 }
 
 SEASON_CODES: Dict[str, str] = {

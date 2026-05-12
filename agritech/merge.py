@@ -98,6 +98,9 @@ def calibrate_predictions(
         "pred_area_ha",
         "frac_veg",
         "mean_ndvi_peak",
+        # Paper 2: chlorophyll-sensitive features
+        "mean_mtci_peak",
+        "mean_s2rep_peak",
     ]
 
     available = [c for c in feature_cols if c in merged.columns]
