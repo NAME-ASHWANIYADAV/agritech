@@ -73,9 +73,16 @@ def _mask_s2_clouds(image):
 
 
 def _add_indices(image):
-    """Compute NDVI, EVI, LSWI, and BSI from Sentinel-2 bands."""
+    """Compute spectral indices from Sentinel-2 bands.
+
+    Core: NDVI, EVI, LSWI, BSI
+    improvement_v1: +NDRE, CIre, IRECI, MTCI, PSRI (red-edge + chlorophyll)
+    """
     b2 = image.select("B2")   # Blue
     b4 = image.select("B4")   # Red
+    b5 = image.select("B5")   # Red-edge 1 (705nm)
+    b6 = image.select("B6")   # Red-edge 2 (740nm)
+    b7 = image.select("B7")   # Red-edge 3 (783nm)
     b8 = image.select("B8")   # NIR
     b11 = image.select("B11")  # SWIR-1
 
@@ -95,7 +102,24 @@ def _add_indices(image):
     bsi_den = b11.add(b4).add(b8).add(b2)
     bsi = bsi_num.divide(bsi_den).rename("BSI")
 
-    return image.addBands([ndvi, evi, lswi, bsi])
+    # ---- improvement_v1 Strategy 1: Red-Edge Indices ----
+    # NDRE: wheat fingerprint, rises 0.10→0.50 Nov→Mar
+    ndre = b7.subtract(b5).divide(b7.add(b5).max(1)).rename("NDRE")
+
+    # CIre: Best single yield predictor, linear with chlorophyll
+    cire = b7.divide(b5.max(1)).subtract(1).rename("CIre")
+
+    # IRECI: Mixed pixel resistant (critical for Haryana smallholders)
+    ireci = b7.subtract(b4).divide(b5.divide(b6.max(1)).max(0.001)).rename("IRECI")
+
+    # MTCI: R²~0.80 with wheat yield
+    mtci = b6.subtract(b5).divide(b5.subtract(b4).max(1)).rename("MTCI")
+
+    # improvement_v1 Strategy 3: PSRI for senescence/harvest detection
+    # PSRI = (Red - Blue) / Red-edge2
+    psri = b4.subtract(b2).divide(b6.max(1)).rename("PSRI")
+
+    return image.addBands([ndvi, evi, lswi, bsi, ndre, cire, ireci, mtci, psri])
 
 
 def _monthly_composite(collection, year, month, duration_days=31):
@@ -440,6 +464,46 @@ def _estimate_year_advanced(
         s1_pre.select("VH")
     ).rename("VH_change")
 
+    # ---- improvement_v1 Strategy 2: Enhanced SAR Features ----
+    # VH/VV ratio at peak (best wheat feature R²=0.77)
+    vh_vv_peak = s1_peak.select("VH").subtract(
+        s1_peak.select("VV")
+    ).rename("VH_VV_peak")
+
+    # DpRVI = 4*VH_lin/(VV_lin+VH_lin) at peak
+    vv_peak_lin = ee.Image(10).pow(s1_peak.select("VV").divide(10))
+    vh_peak_lin = ee.Image(10).pow(s1_peak.select("VH").divide(10))
+    dprvi = vh_peak_lin.multiply(4).divide(
+        vv_peak_lin.add(vh_peak_lin).max(0.0001)
+    ).rename("DpRVI_peak")
+
+    # Soil-moisture-adjusted VH (Paper 6 approach)
+    vv_pre_lin = ee.Image(10).pow(s1_pre.select("VV").divide(10))
+    delta_vv = vv_peak_lin.subtract(vv_pre_lin).divide(
+        vv_peak_lin.max(0.0001)
+    ).clamp(-0.5, 0.5)
+    vh_adj_lin = ee.Image(1).subtract(delta_vv).multiply(vh_peak_lin)
+    vh_adjusted = vh_adj_lin.max(0.0001).log10().multiply(10).rename("VH_adjusted")
+
+    # ---- improvement_v1 Strategy 3: CIre Temporal Trajectory ----
+    # KEY NEW FEATURE: wheat CIre peaks Feb-Mar, mustard peaks Dec-Jan
+    # This is the wheat/mustard separator!
+    cire_pre = pre.select("CIre").rename("CIre_pre")    # Nov-Dec (mustard peak)
+    cire_peak = peak.select("CIre").rename("CIre_peak")  # Jan-Feb (wheat rising)
+    cire_late = late.select("CIre").rename("CIre_late")  # Mar-Apr (wheat peak)
+
+    # CIre temporal change: wheat = positive (rising), mustard = negative (falling)
+    cire_change = cire_peak.subtract(cire_pre).rename("CIre_change")
+
+    # NDRE at peak for wheat fingerprint
+    ndre_peak = peak.select("NDRE").rename("NDRE_peak")
+
+    # MTCI at peak for yield correlation (R²~0.80)
+    mtci_peak = peak.select("MTCI").rename("MTCI_peak")
+
+    # PSRI at late season for senescence detection
+    psri_late = late.select("PSRI").rename("PSRI_late")
+
     # ---- Phenological wheat classification (for pixel-area feature) ----
     amplitude = ndvi_peak.subtract(ndvi_pre)
     senescence = ndvi_peak.subtract(ndvi_late)
@@ -489,6 +553,15 @@ def _estimate_year_advanced(
         vh_change.rename("vh_change_mean"),
         ndvi_max.rename("mean_ndvi_max"),
         amplitude.rename("mean_amplitude"),
+        # improvement_v1: Strategy 1 (red-edge) + Strategy 3 (chlorophyll)
+        cire_peak.rename("mean_cire_peak"),
+        cire_change.rename("mean_cire_change"),
+        ndre_peak.rename("mean_ndre_peak"),
+        mtci_peak.rename("mean_mtci_peak"),
+        # improvement_v1: Strategy 2 (enhanced SAR)
+        vh_vv_peak.rename("mean_vh_vv_peak"),
+        dprvi.rename("mean_dprvi"),
+        vh_adjusted.rename("mean_vh_adjusted"),
     ])
 
     # Reduce to district level
@@ -552,6 +625,15 @@ def _estimate_year_advanced(
                 "vh_change_mean": float(prop.get("vh_change_mean_mean", 0) or 0),
                 "mean_ndvi_max": float(prop.get("mean_ndvi_max_mean", 0) or 0),
                 "mean_amplitude": float(prop.get("mean_amplitude_mean", 0) or 0),
+                # improvement_v1: red-edge + chlorophyll dynamics
+                "mean_cire_peak": float(prop.get("mean_cire_peak_mean", 0) or 0),
+                "mean_cire_change": float(prop.get("mean_cire_change_mean", 0) or 0),
+                "mean_ndre_peak": float(prop.get("mean_ndre_peak_mean", 0) or 0),
+                "mean_mtci_peak": float(prop.get("mean_mtci_peak_mean", 0) or 0),
+                # improvement_v1: enhanced SAR
+                "mean_vh_vv_peak": float(prop.get("mean_vh_vv_peak_mean", 0) or 0),
+                "mean_dprvi": float(prop.get("mean_dprvi_mean", 0) or 0),
+                "mean_vh_adjusted": float(prop.get("mean_vh_adjusted_mean", 0) or 0),
             }
         )
 

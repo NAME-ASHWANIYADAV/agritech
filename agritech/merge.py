@@ -98,6 +98,15 @@ def calibrate_predictions(
         "pred_area_ha",
         "frac_veg",
         "mean_ndvi_peak",
+        # improvement_v1: red-edge + chlorophyll dynamics
+        "mean_cire_peak",
+        "mean_cire_change",     # KEY: wheat/mustard separator
+        "mean_ndre_peak",
+        "mean_mtci_peak",
+        # improvement_v1: enhanced SAR
+        "mean_vh_vv_peak",
+        "mean_dprvi",
+        "mean_vh_adjusted",
     ]
 
     available = [c for c in feature_cols if c in merged.columns]
