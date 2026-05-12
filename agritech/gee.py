@@ -150,11 +150,15 @@ def _build_optical_features(fc_geom, year_start: int, cloud_max: float):
 
 
 def _build_sar_features(fc_geom, year_start: int):
-    """Build a 6-band SAR feature stack from monthly S1 composites.
+    """Build SAR feature stack from monthly S1 composites.
+
+    Paper 7 (Canisius et al., 2018): VH/VV ratio is the #1 feature
+    for wheat from Sentinel-1 (R²=0.77 with LAIe vs raw VV R²=0.02).
+    Temporal smoothing improves R² by +0.18 to +0.30.
 
     Returns an ee.Image with bands:
-        VH_nov, VV_nov, VH_jan, VV_jan, VH_mar, VV_mar
-    Also computes VH/VV cross-ratio for peak month.
+        VH_nov, VV_nov, VH_jan, VV_jan, VH_mar, VV_mar,
+        VH_VV_jan, VH_VV_nov, VH_VV_mar, VH_VV_trend
     """
     s1 = (
         ee.ImageCollection("COPERNICUS/S1_GRD")
@@ -177,22 +181,30 @@ def _build_sar_features(fc_geom, year_start: int):
     ]
 
     bands = []
+    vh_vv_images = {}  # Store VH/VV per month for trend
     for suffix, yr, mo in sar_months:
         start = ee.Date.fromYMD(yr, mo, 1)
         end = start.advance(31, "day")
-        monthly = s1.filterDate(start, end).median()
+        # Paper 7: temporal smoothing via wider window (45 days)
+        smooth_start = start.advance(-15, "day")
+        smooth_end = end.advance(15, "day")
+        monthly = s1.filterDate(smooth_start, smooth_end).median()
         bands.append(monthly.select("VH").rename(f"VH_{suffix}"))
         bands.append(monthly.select("VV").rename(f"VV_{suffix}"))
 
-    # Cross-ratio for peak month (Jan)
-    jan_comp = s1.filterDate(
-        ee.Date.fromYMD(year_start + 1, 1, 1),
-        ee.Date.fromYMD(year_start + 1, 2, 1),
-    ).median()
-    vh_vv = jan_comp.select("VH").subtract(jan_comp.select("VV")).rename(
-        "VH_VV_jan"
-    )
-    bands.append(vh_vv)
+        # Paper 7: VH/VV ratio (in dB) — best wheat feature
+        vh_vv = monthly.select("VH").subtract(
+            monthly.select("VV")
+        ).rename(f"VH_VV_{suffix}")
+        bands.append(vh_vv)
+        vh_vv_images[suffix] = vh_vv
+
+    # Paper 7: VH/VV temporal trend (wheat decreases, mustard increases)
+    # Trend = (VH/VV_mar - VH/VV_nov) captures structural development
+    vh_vv_trend = vh_vv_images["mar"].subtract(
+        vh_vv_images["nov"]
+    ).rename("VH_VV_trend")
+    bands.append(vh_vv_trend)
 
     return ee.Image.cat(bands)
 
@@ -489,6 +501,9 @@ def _estimate_year_advanced(
         vh_change.rename("vh_change_mean"),
         ndvi_max.rename("mean_ndvi_max"),
         amplitude.rename("mean_amplitude"),
+        # Paper 7: VH/VV ratio features (best wheat feature R²=0.77)
+        sar_stack.select("VH_VV_jan").rename("mean_vh_vv_jan"),
+        sar_stack.select("VH_VV_trend").rename("mean_vh_vv_trend"),
     ])
 
     # Reduce to district level
@@ -552,6 +567,9 @@ def _estimate_year_advanced(
                 "vh_change_mean": float(prop.get("vh_change_mean_mean", 0) or 0),
                 "mean_ndvi_max": float(prop.get("mean_ndvi_max_mean", 0) or 0),
                 "mean_amplitude": float(prop.get("mean_amplitude_mean", 0) or 0),
+                # Paper 7: VH/VV ratio features
+                "mean_vh_vv_jan": float(prop.get("mean_vh_vv_jan_mean", 0) or 0),
+                "mean_vh_vv_trend": float(prop.get("mean_vh_vv_trend_mean", 0) or 0),
             }
         )
 

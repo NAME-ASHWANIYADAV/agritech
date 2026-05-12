@@ -98,6 +98,9 @@ def calibrate_predictions(
         "pred_area_ha",
         "frac_veg",
         "mean_ndvi_peak",
+        # Paper 7: VH/VV ratio (best wheat feature R²=0.77)
+        "mean_vh_vv_jan",
+        "mean_vh_vv_trend",
     ]
 
     available = [c for c in feature_cols if c in merged.columns]
