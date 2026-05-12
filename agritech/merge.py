@@ -89,8 +89,11 @@ def calibrate_predictions(
 ) -> pd.DataFrame:
     """Apply multi-feature regression calibration to correct bias.
 
-    Uses aggregate spectral features (pred_area_ha, frac_veg, mean_ndvi_peak)
-    to predict wheat area via Ridge regression.
+    Uses aggregate spectral features to predict wheat area via Ridge regression.
+
+    Paper 1 (Yang et al., 2023): Red-edge features (NDRE, CIre, GNDVI)
+    added to improve calibration by capturing chlorophyll and canopy
+    structure information missed by standard NDVI.
     """
     import numpy as np
 
@@ -98,6 +101,10 @@ def calibrate_predictions(
         "pred_area_ha",
         "frac_veg",
         "mean_ndvi_peak",
+        # [Paper 1] Red-edge calibration features
+        "mean_ndre_peak",
+        "mean_cire_peak",
+        "mean_gndvi_peak",
     ]
 
     available = [c for c in feature_cols if c in merged.columns]

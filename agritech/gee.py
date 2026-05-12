@@ -7,6 +7,7 @@ Provides two detection strategies:
     1. SCL cloud/shadow masking
     2. Monthly median composites (Nov → Mar)
     3. Multi-spectral indices (NDVI, EVI, LSWI, BSI)
+       + Red-Edge indices (NDRE, GNDVI, CIre, MCARI) [Paper 1: Yang et al., 2023]
     4. Sentinel-1 SAR fusion (VH, VV, VH/VV)
     5. Phenological rule-based wheat mask
     6. Random Forest classifier trained on pseudo-labels
@@ -73,12 +74,29 @@ def _mask_s2_clouds(image):
 
 
 def _add_indices(image):
-    """Compute NDVI, EVI, LSWI, and BSI from Sentinel-2 bands."""
-    b2 = image.select("B2")   # Blue
-    b4 = image.select("B4")   # Red
-    b8 = image.select("B8")   # NIR
-    b11 = image.select("B11")  # SWIR-1
+    """Compute NDVI, EVI, LSWI, BSI + 4 Red-Edge indices from Sentinel-2.
 
+    Red-Edge indices added per Paper 1 (Yang et al., 2023):
+    - NDRE: Red-edge NDVI — best wheat/mustard discriminator
+    - GNDVI: Green NDVI — additional vegetation structure info
+    - CIre: Chlorophyll Index Red-Edge — best single yield predictor
+    - MCARI: Modified Chlorophyll Absorption Ratio — green-up detection
+
+    Paper 1 showed OSI+RF improves crop monitoring by 10-31% over
+    standard indices alone. Red-edge (700-750nm) is the most
+    nitrogen/crop-sensitive spectral region.
+    """
+    b2 = image.select("B2")    # Blue (490nm)
+    b3 = image.select("B3")    # Green (560nm)
+    b4 = image.select("B4")    # Red (665nm)
+    b5 = image.select("B5")    # Red-edge 1 (705nm)
+    b6 = image.select("B6")    # Red-edge 2 (740nm)
+    b7 = image.select("B7")    # Red-edge 3 (783nm)
+    b8 = image.select("B8")    # NIR (842nm)
+    b8a = image.select("B8A")  # Narrow NIR (865nm)
+    b11 = image.select("B11")  # SWIR-1 (1610nm)
+
+    # --- Existing indices (unchanged) ---
     ndvi = b8.subtract(b4).divide(b8.add(b4)).rename("NDVI")
 
     # EVI = 2.5 * (NIR - Red) / (NIR + 6*Red - 7.5*Blue + 1e4)
@@ -95,7 +113,26 @@ def _add_indices(image):
     bsi_den = b11.add(b4).add(b8).add(b2)
     bsi = bsi_num.divide(bsi_den).rename("BSI")
 
-    return image.addBands([ndvi, evi, lswi, bsi])
+    # --- NEW: Red-Edge indices [Paper 1: Yang et al., 2023] ---
+    # NDRE: Normalized Difference Red-Edge — uses narrow NIR (B8A)
+    # Best for wheat vs mustard discrimination (peaks later in wheat)
+    ndre = b8a.subtract(b5).divide(b8a.add(b5)).rename("NDRE")
+
+    # GNDVI: Green Normalized Difference Vegetation Index
+    # Provides additional vegetation structure information
+    gndvi = b8.subtract(b3).divide(b8.add(b3)).rename("GNDVI")
+
+    # CIre: Chlorophyll Index Red-Edge — linear with chlorophyll content
+    # Best single yield predictor (improvement_v1); R²~0.80 with wheat yield
+    cire = b7.divide(b5).subtract(1).rename("CIre")
+
+    # MCARI: Modified Chlorophyll Absorption Ratio Index
+    # Sensitive to green-up detection and canopy chlorophyll
+    mcari = b5.subtract(b4).subtract(
+        b5.subtract(b3).multiply(0.2)
+    ).multiply(b5.divide(b4)).rename("MCARI")
+
+    return image.addBands([ndvi, evi, lswi, bsi, ndre, gndvi, cire, mcari])
 
 
 def _monthly_composite(collection, year, month, duration_days=31):
@@ -107,14 +144,11 @@ def _monthly_composite(collection, year, month, duration_days=31):
 
 
 def _build_optical_features(fc_geom, year_start: int, cloud_max: float):
-    """Build a 20-band optical feature stack from monthly S2 composites.
+    """Build a 40-band optical feature stack from monthly S2 composites.
 
-    Returns an ee.Image with bands:
-        NDVI_nov, EVI_nov, LSWI_nov, BSI_nov,
-        NDVI_dec, EVI_dec, LSWI_dec, BSI_dec,
-        NDVI_jan, EVI_jan, LSWI_jan, BSI_jan,
-        NDVI_feb, EVI_feb, LSWI_feb, BSI_feb,
-        NDVI_mar, EVI_mar, LSWI_mar, BSI_mar
+    Returns an ee.Image with bands (8 indices × 5 months = 40 bands):
+        NDVI_nov, EVI_nov, LSWI_nov, BSI_nov, NDRE_nov, GNDVI_nov, CIre_nov, MCARI_nov,
+        ... (repeated for dec, jan, feb, mar)
     """
     s2 = (
         ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
@@ -125,7 +159,7 @@ def _build_optical_features(fc_geom, year_start: int, cloud_max: float):
         .map(_add_indices)
     )
 
-    indices = ["NDVI", "EVI", "LSWI", "BSI"]
+    indices = ["NDVI", "EVI", "LSWI", "BSI", "NDRE", "GNDVI", "CIre", "MCARI"]
     months = [
         ("nov", year_start, 11),
         ("dec", year_start, 12),
@@ -412,6 +446,11 @@ def _estimate_year_advanced(
     ndvi_late = late.select("NDVI").rename("NDVI_late")
     ndvi_max = s2.select("NDVI").max().rename("NDVI_max")
 
+    # [Paper 1: Yang et al., 2023] Red-edge peak features
+    ndre_peak = peak.select("NDRE").rename("NDRE_peak")
+    cire_peak = peak.select("CIre").rename("CIre_peak")
+    gndvi_peak = peak.select("GNDVI").rename("GNDVI_peak")
+
     # ---- SAR ----
     print(
         f"[INFO] Adding SAR features for "
@@ -489,6 +528,10 @@ def _estimate_year_advanced(
         vh_change.rename("vh_change_mean"),
         ndvi_max.rename("mean_ndvi_max"),
         amplitude.rename("mean_amplitude"),
+        # [Paper 1] Red-edge district features
+        ndre_peak.rename("mean_ndre_peak"),
+        cire_peak.rename("mean_cire_peak"),
+        gndvi_peak.rename("mean_gndvi_peak"),
     ])
 
     # Reduce to district level
@@ -552,6 +595,10 @@ def _estimate_year_advanced(
                 "vh_change_mean": float(prop.get("vh_change_mean_mean", 0) or 0),
                 "mean_ndvi_max": float(prop.get("mean_ndvi_max_mean", 0) or 0),
                 "mean_amplitude": float(prop.get("mean_amplitude_mean", 0) or 0),
+                # [Paper 1] Red-edge features
+                "mean_ndre_peak": float(prop.get("mean_ndre_peak_mean", 0) or 0),
+                "mean_cire_peak": float(prop.get("mean_cire_peak_mean", 0) or 0),
+                "mean_gndvi_peak": float(prop.get("mean_gndvi_peak_mean", 0) or 0),
             }
         )
 
