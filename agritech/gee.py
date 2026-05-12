@@ -452,6 +452,15 @@ def _estimate_year_advanced(
         s1_pre.select("VH")
     ).rename("VH_change")
 
+    # Paper 7: VH/VV ratio (best wheat feature R²=0.77 with LAIe)
+    vh_vv_jan = s1_peak.select("VH").subtract(
+        s1_peak.select("VV")
+    ).rename("VH_VV_jan")
+
+    # VH/VV temporal trend: wheat decreases, mustard increases
+    vh_vv_pre = s1_pre.select("VH").subtract(s1_pre.select("VV"))
+    vh_vv_trend = vh_vv_jan.subtract(vh_vv_pre).rename("VH_VV_trend")
+
     # ---- Phenological wheat classification (for pixel-area feature) ----
     amplitude = ndvi_peak.subtract(ndvi_pre)
     senescence = ndvi_peak.subtract(ndvi_late)
@@ -501,9 +510,9 @@ def _estimate_year_advanced(
         vh_change.rename("vh_change_mean"),
         ndvi_max.rename("mean_ndvi_max"),
         amplitude.rename("mean_amplitude"),
-        # Paper 7: VH/VV ratio features (best wheat feature R²=0.77)
-        sar_stack.select("VH_VV_jan").rename("mean_vh_vv_jan"),
-        sar_stack.select("VH_VV_trend").rename("mean_vh_vv_trend"),
+        # Paper 7: VH/VV ratio features
+        vh_vv_jan.rename("mean_vh_vv_jan"),
+        vh_vv_trend.rename("mean_vh_vv_trend"),
     ])
 
     # Reduce to district level
