@@ -7,3 +7,16 @@ plotly>=5.10
 
 # Optional: Google Earth Engine (needed for satellite predictions)
 # earthengine-api>=0.1.370
+
+# BAH 2026 Challenge 6: Dashboard & Visualization
+streamlit>=1.30
+streamlit-folium>=0.18
+folium>=0.15
+
+# BAH 2026 Challenge 6: Deep Learning Classifier (optional)
+# torch>=2.0
+# torchvision>=0.15
+
+# BAH 2026 Challenge 6: Geospatial
+# geemap>=0.30
+# rasterio>=1.3

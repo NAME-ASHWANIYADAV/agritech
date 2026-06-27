@@ -858,3 +858,248 @@ def estimate_pred_area_with_gee(
         reduce_scale=60.0,
         use_legacy=use_legacy,
     )
+
+
+# ======================================================================
+# BAH 2026 Challenge 6: Pixel-Level Multi-Crop Map Generation
+# ======================================================================
+
+
+def generate_pixel_crop_map(
+    states: List[str],
+    year_start: int,
+    gee_project: str,
+    cloud_max: float = 60.0,
+):
+    """Generate pixel-level multi-crop classification map.
+
+    This is the KEY upgrade from district-level aggregation to pixel-level
+    maps as required by Challenge 6: "high-resolution crop type maps".
+
+    Uses the same feature computation pipeline as _estimate_year_advanced()
+    but instead of aggregating to districts, produces a classified ee.Image
+    where each pixel has a crop type class ID.
+
+    Args:
+        states: List of state names
+        year_start: Rabi season start year
+        gee_project: GEE project ID
+        cloud_max: Max cloud percentage for S2 filtering
+
+    Returns:
+        Tuple of (classified_image, stress_image, feature_stack, fc)
+        All are ee.Image objects that can be exported or visualized.
+    """
+    from agritech.crop_classifier import classify_rabi_crops_rules
+    from agritech.stress import compute_stress_index_gee, compute_historical_baseline_gee
+
+    init_ee(gee_project)
+    fc = district_fc(states)
+    fc_geom = fc.geometry()
+
+    print(f"[PIXEL] Building pixel-level features for {year_start}-{year_start+1}...")
+
+    # ---- Optical composites (same as _estimate_year_advanced) ----
+    s2 = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(fc_geom)
+        .filterDate(f"{year_start}-10-15", f"{year_start + 1}-04-15")
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", cloud_max))
+        .map(_mask_s2_clouds)
+        .map(_add_indices)
+    )
+
+    pre = s2.filterDate(f"{year_start}-11-01", f"{year_start}-12-15").median()
+    peak = s2.filterDate(f"{year_start + 1}-01-01", f"{year_start + 1}-02-28").median()
+    late = s2.filterDate(f"{year_start + 1}-03-01", f"{year_start + 1}-04-10").median()
+
+    ndvi_pre = pre.select("NDVI").rename("NDVI_pre")
+    ndvi_peak = peak.select("NDVI").rename("NDVI_peak")
+    ndvi_late = late.select("NDVI").rename("NDVI_late")
+    ndvi_max = s2.select("NDVI").max().rename("NDVI_max")
+    evi_peak = peak.select("EVI").rename("EVI_peak")
+    lswi_peak = peak.select("LSWI").rename("LSWI_peak")
+
+    # Red-edge indices
+    cire_pre = pre.select("CIre").rename("CIre_pre")
+    cire_peak = peak.select("CIre").rename("CIre_peak")
+    cire_change = cire_peak.subtract(cire_pre).rename("CIre_change")
+    ndre_peak = peak.select("NDRE").rename("NDRE_peak")
+    mtci_peak = peak.select("MTCI").rename("MTCI_peak")
+    psri_late = late.select("PSRI").rename("PSRI_late")
+
+    # ---- SAR features ----
+    print(f"[PIXEL] Adding SAR features...")
+    s1 = (
+        ee.ImageCollection("COPERNICUS/S1_GRD")
+        .filterBounds(fc_geom)
+        .filter(ee.Filter.eq("instrumentMode", "IW"))
+        .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
+        .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
+        .filter(ee.Filter.eq("orbitProperties_pass", "ASCENDING"))
+        .select(["VH", "VV"])
+    )
+
+    s1_pre = s1.filterDate(f"{year_start}-11-01", f"{year_start}-12-15").median()
+    s1_peak = s1.filterDate(f"{year_start + 1}-01-01", f"{year_start + 1}-02-28").median()
+
+    # DpRVI
+    vv_peak_lin = ee.Image(10).pow(s1_peak.select("VV").divide(10))
+    vh_peak_lin = ee.Image(10).pow(s1_peak.select("VH").divide(10))
+    dprvi = vh_peak_lin.multiply(4).divide(
+        vv_peak_lin.add(vh_peak_lin).max(0.0001)
+    ).rename("DpRVI_peak")
+
+    # VH/VV ratio
+    vh_vv_peak = s1_peak.select("VH").subtract(
+        s1_peak.select("VV")
+    ).rename("VH_VV_peak")
+
+    # Soil-moisture-adjusted VH
+    vv_pre_lin = ee.Image(10).pow(s1_pre.select("VV").divide(10))
+    delta_vv = vv_peak_lin.subtract(vv_pre_lin).divide(
+        vv_peak_lin.max(0.0001)
+    ).clamp(-0.5, 0.5)
+    vh_adj_lin = ee.Image(1).subtract(delta_vv).multiply(vh_peak_lin)
+    vh_adjusted = vh_adj_lin.max(0.0001).log10().multiply(10).rename("VH_adjusted")
+
+    # ---- Multi-Crop Classification (PIXEL-LEVEL) ----
+    print(f"[PIXEL] Running multi-crop classification...")
+    crop_map = classify_rabi_crops_rules(
+        ndvi_pre=ndvi_pre,
+        ndvi_peak=ndvi_peak,
+        ndvi_late=ndvi_late,
+        ndvi_max=ndvi_max,
+        evi_peak=evi_peak,
+        lswi_peak=lswi_peak,
+        cire_pre=cire_pre,
+        cire_peak=cire_peak,
+        cire_change=cire_change,
+        ndre_peak=ndre_peak,
+        mtci_peak=mtci_peak,
+        psri_late=psri_late,
+        dprvi=dprvi,
+        vh_vv_peak=vh_vv_peak,
+        vh_adjusted=vh_adjusted,
+    )
+
+    # ---- Stress Index (PIXEL-LEVEL) ----
+    print(f"[PIXEL] Computing stress index...")
+    hist_ndvi, hist_lswi = compute_historical_baseline_gee(
+        fc_geom, year_start, n_years=5, cloud_max=cloud_max
+    )
+    stress_map = compute_stress_index_gee(
+        ndvi_current=ndvi_peak,
+        ndvi_historical_mean=hist_ndvi,
+        lswi_current=lswi_peak,
+        vh_adjusted=vh_adjusted,
+        crop_type_image=crop_map,
+    )
+
+    # ---- Feature stack for export ----
+    feature_stack = ee.Image.cat([
+        crop_map,
+        stress_map,
+        ndvi_peak, ndvi_pre, ndvi_late,
+        evi_peak, lswi_peak,
+        cire_peak, cire_change,
+        ndre_peak, mtci_peak,
+        dprvi, vh_vv_peak, vh_adjusted,
+    ])
+
+    print(f"[PIXEL] Pixel-level maps ready for {year_start}-{year_start+1}")
+    return crop_map, stress_map, feature_stack, fc
+
+
+def export_crop_map_to_drive(
+    crop_map,
+    stress_map,
+    region,
+    year_start: int,
+    folder: str = "KrishiDrishti_Outputs",
+    scale: int = 10,
+    crs: str = "EPSG:4326",
+):
+    """Export pixel-level crop and stress maps to Google Drive.
+
+    Creates GeoTIFF files that can be visualized in QGIS, Google Earth,
+    or the KrishiDrishti dashboard.
+
+    Args:
+        crop_map: Classified crop type ee.Image
+        stress_map: Stress index ee.Image
+        region: Export region geometry
+        year_start: Rabi year
+        folder: Google Drive folder name
+        scale: Export resolution in meters (10m = Sentinel-2 native)
+        crs: Coordinate reference system
+
+    Returns:
+        Tuple of (crop_task, stress_task) — GEE export tasks
+    """
+    crop_task = ee.batch.Export.image.toDrive(
+        image=crop_map.toUint8(),
+        description=f"crop_type_map_{year_start}",
+        folder=folder,
+        fileNamePrefix=f"crop_type_{year_start}_{year_start+1}",
+        region=region,
+        scale=scale,
+        crs=crs,
+        maxPixels=1e10,
+    )
+
+    stress_task = ee.batch.Export.image.toDrive(
+        image=stress_map.toFloat(),
+        description=f"stress_map_{year_start}",
+        folder=folder,
+        fileNamePrefix=f"stress_index_{year_start}_{year_start+1}",
+        region=region,
+        scale=scale,
+        crs=crs,
+        maxPixels=1e10,
+    )
+
+    crop_task.start()
+    stress_task.start()
+
+    print(f"[EXPORT] Crop map export started: crop_type_{year_start}_{year_start+1}")
+    print(f"[EXPORT] Stress map export started: stress_index_{year_start}_{year_start+1}")
+    print(f"[EXPORT] Check Google Drive folder: {folder}")
+
+    return crop_task, stress_task
+
+
+def get_map_visualization_params():
+    """Get visualization parameters for GEE map display.
+
+    Returns parameters for ee.Map.addLayer() or geemap display.
+    """
+    crop_vis = {
+        "min": 0,
+        "max": 6,
+        "palette": [
+            "#8B4513",  # 0: Fallow (brown)
+            "#228B22",  # 1: Wheat (green)
+            "#FFD700",  # 2: Mustard (gold)
+            "#00CED1",  # 3: Rice (turquoise)
+            "#9400D3",  # 4: Sugarcane (purple)
+            "#FF6347",  # 5: Cotton (tomato)
+            "#808080",  # 6: Other (gray)
+        ],
+    }
+
+    stress_vis = {
+        "min": 0,
+        "max": 1,
+        "palette": [
+            "#006400",  # 0.0: No stress (dark green)
+            "#228B22",  # 0.2: Minimal
+            "#ADFF2F",  # 0.4: Moderate low
+            "#FFD700",  # 0.5: Moderate
+            "#FF8C00",  # 0.6: Moderate high
+            "#FF4500",  # 0.8: High
+            "#DC143C",  # 1.0: Critical (crimson)
+        ],
+    }
+
+    return {"crop": crop_vis, "stress": stress_vis}
